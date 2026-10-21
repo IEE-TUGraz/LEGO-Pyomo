@@ -1,0 +1,803 @@
+"""
+Operating envelopes for LEGO case studies.
+
+For every selected node, the upper and lower operating envelope are computed: the largest additional injection
+(positive) and withdrawal (negative) at the node that the network can accommodate in each timestep. The dispatch of
+the solved base case stays fixed and a single balancing hub absorbs the additional power; all other hubs keep their
+profiles. Only the DC power flow is supported (no SOCP).
+
+Settings (YAML), output files, status file and exit codes follow the contract of the Operating-Envelope-Dashboard
+(schema version SCHEMA_VERSION), see OperatingEnvelope.md.
+
+Usage:
+    python OperatingEnvelope.py --config settings.yml [--output folder] [--validate]
+"""
+import argparse
+import copy
+import dataclasses
+import datetime
+import json
+import logging
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+import traceback
+from pathlib import Path
+
+import numpy as np
+import pyomo.environ as pyo
+import yaml
+from pyomo.core import TransformationFactory
+from pyomo.util.infeasible import log_infeasible_constraints
+
+from InOutModule import SQLiteWriter
+from InOutModule.CaseStudy import CaseStudy
+from InOutModule.printer import Printer
+from LEGO.LEGO import LEGO
+
+printer = Printer.getInstance()
+
+SCHEMA_VERSION = 1
+MODEL_DEFAULTS_FILE = "OperatingEnvelope.yml"  # Optional per-case-study defaults, located in the case study folder
+DEFAULT_SETTINGS = {
+    "schema_version": SCHEMA_VERSION,
+    "case_study": None,
+    "output_dir": None,
+    "nodes": {"mode": "single", "list": []},
+    "balancing": {"hub": None, "p_min": None, "p_max": None},
+    "time": {"k_start": None, "k_end": None},
+    "solver": {"name": None, "options": {}},
+    "output": {"line_flows": "limiting", "base_sqlite": False},
+}
+NODE_MODES = ("single", "list", "all", "zoi")
+LINE_FLOW_OPTIONS = ("all", "limiting", "none")
+BOUNDS = ("max", "min")  # Upper envelope (max. injection) first, then lower envelope (max. withdrawal)
+EXIT_CODES = {
+    "INTERNAL": 1,
+    "SETTINGS_ERROR": 2,
+    "DATA_ERROR": 2,
+    "INFEASIBLE": 3,
+    "UNBOUNDED": 3,
+    "TIME_LIMIT": 3,
+    "SOLVER_NOT_AVAILABLE": 4,
+    "LICENSE_ERROR": 4,
+    "CANCELLED": 5,
+}
+LIMIT_TOLERANCE = 1e-4  # Relative tolerance for a line (or the balancing hub) to count as being at its limit
+NETWORK_STATE_VARIABLES = ("vLineP", "vTheta", "vLineOverload")  # Stay free in the envelope model, everything else is fixed to the base case
+
+
+class EnvelopeError(Exception):
+    """Error with a contract error code, reported in status.json and mapped to the exit code."""
+
+    def __init__(self, code: str, message: str, details: dict = None):
+        super().__init__(message)
+        self.code = code
+        self.message = message
+        self.details = details or {}
+
+    @property
+    def exit_code(self) -> int:
+        return EXIT_CODES[self.code]
+
+    def to_dict(self) -> dict:
+        return {"code": self.code, "message": self.message, "details": self.details}
+
+
+########################################################################################################################
+# Settings
+########################################################################################################################
+
+def deep_merge(base: dict, override: dict) -> dict:
+    """Returns a copy of base with override merged into it (nested dicts are merged, all other values replaced)."""
+    merged = copy.deepcopy(base)
+    for key, value in override.items():
+        if isinstance(value, dict) and isinstance(merged.get(key), dict):
+            merged[key] = deep_merge(merged[key], value)
+        else:
+            merged[key] = copy.deepcopy(value)
+    return merged
+
+
+def merge_settings(*layers: dict) -> dict:
+    """Merges settings layers on top of DEFAULT_SETTINGS, later layers win."""
+    settings = copy.deepcopy(DEFAULT_SETTINGS)
+    for layer in layers:
+        settings = deep_merge(settings, layer)
+    return settings
+
+
+def check_settings(settings: dict) -> dict:
+    """Checks structure and types of (merged) settings without looking at the case study; raises SETTINGS_ERROR."""
+    errors = []
+
+    def check_keys(section_name: str, section, allowed) -> bool:
+        if not isinstance(section, dict):
+            errors.append(f"{section_name}: must be a mapping")
+            return False
+        for unknown in sorted(set(section) - set(allowed)):
+            errors.append(f"{section_name}.{unknown}: unknown setting" if section_name else f"{unknown}: unknown setting")
+        return True
+
+    def is_number(value) -> bool:
+        return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+    if check_keys("", settings, DEFAULT_SETTINGS):
+        if settings.get("schema_version") != SCHEMA_VERSION:
+            errors.append(f"schema_version: must be {SCHEMA_VERSION}, got {settings.get('schema_version')!r}")
+        if not isinstance(settings.get("case_study"), str) or not settings["case_study"]:
+            errors.append("case_study: required")
+        if settings.get("output_dir") is not None and not isinstance(settings["output_dir"], str):
+            errors.append("output_dir: must be a path or null")
+
+        nodes = settings.get("nodes")
+        if check_keys("nodes", nodes, DEFAULT_SETTINGS["nodes"]):
+            if nodes.get("mode") not in NODE_MODES:
+                errors.append(f"nodes.mode: must be one of {', '.join(NODE_MODES)}")
+            node_list = nodes.get("list")
+            if not isinstance(node_list, list) or not all(isinstance(node, str) for node in node_list):
+                errors.append("nodes.list: must be a list of node names")
+            elif nodes.get("mode") == "single" and len(node_list) != 1:
+                errors.append("nodes.list: mode 'single' requires exactly one node")
+            elif nodes.get("mode") == "list" and len(node_list) == 0:
+                errors.append("nodes.list: mode 'list' requires at least one node")
+
+        balancing = settings.get("balancing")
+        if check_keys("balancing", balancing, DEFAULT_SETTINGS["balancing"]):
+            if not isinstance(balancing.get("hub"), str) or not balancing["hub"]:
+                errors.append("balancing.hub: required")
+            for key in ("p_min", "p_max"):
+                if balancing.get(key) is not None and not is_number(balancing[key]):
+                    errors.append(f"balancing.{key}: must be a number (MW) or null")
+            if is_number(balancing.get("p_min")) and is_number(balancing.get("p_max")) and balancing["p_min"] > balancing["p_max"]:
+                errors.append("balancing: p_min must not be greater than p_max")
+
+        time_window = settings.get("time")
+        if check_keys("time", time_window, DEFAULT_SETTINGS["time"]):
+            k_start, k_end = time_window.get("k_start"), time_window.get("k_end")
+            if (k_start is None) != (k_end is None):
+                errors.append("time: k_start and k_end must either both be set or both be null")
+            elif k_start is not None and not (isinstance(k_start, str) and isinstance(k_end, str)):
+                errors.append("time: k_start and k_end must be timestep names such as k0001")
+
+        solver = settings.get("solver")
+        if check_keys("solver", solver, DEFAULT_SETTINGS["solver"]):
+            if solver.get("name") is not None and not isinstance(solver["name"], str):
+                errors.append("solver.name: must be a solver name or null")
+            if not isinstance(solver.get("options"), dict):
+                errors.append("solver.options: must be a mapping")
+
+        output = settings.get("output")
+        if check_keys("output", output, DEFAULT_SETTINGS["output"]):
+            if output.get("line_flows") not in LINE_FLOW_OPTIONS:
+                errors.append(f"output.line_flows: must be one of {', '.join(LINE_FLOW_OPTIONS)}")
+            if not isinstance(output.get("base_sqlite"), bool):
+                errors.append("output.base_sqlite: must be true or false")
+
+    if errors:
+        raise EnvelopeError("SETTINGS_ERROR", "Invalid settings: " + "; ".join(errors), {"errors": errors})
+    return settings
+
+
+def _read_yaml(path: Path) -> dict:
+    try:
+        content = yaml.safe_load(path.read_text(encoding="utf-8"))
+    except (OSError, yaml.YAMLError) as e:
+        raise EnvelopeError("SETTINGS_ERROR", f"Could not read settings file '{path}': {e}")
+    if content is None:
+        return {}
+    if not isinstance(content, dict):
+        raise EnvelopeError("SETTINGS_ERROR", f"Settings file '{path}' must contain a mapping")
+    content.pop("run", None)  # Metadata block of a run.yml, ignored so that every run.yml can be reused as settings
+    return content
+
+
+def load_settings(config_path: str | Path) -> dict:
+    """Reads a settings file, merges it with the defaults of its case study and checks the result."""
+    config_path = Path(config_path).resolve()
+    config = _read_yaml(config_path)
+    if not isinstance(config.get("case_study"), str) or not config["case_study"]:
+        raise EnvelopeError("SETTINGS_ERROR", "Invalid settings: case_study: required", {"errors": ["case_study: required"]})
+    case_study_path = (config_path.parent / config["case_study"]).resolve()
+
+    model_defaults = {}
+    model_defaults_path = case_study_path / MODEL_DEFAULTS_FILE
+    if model_defaults_path.is_file() and model_defaults_path != config_path:
+        model_defaults = _read_yaml(model_defaults_path)
+        model_defaults.pop("case_study", None)
+        model_defaults.pop("output_dir", None)
+
+    settings = merge_settings(model_defaults, config)
+    settings["case_study"] = str(case_study_path)
+    if isinstance(settings.get("output_dir"), str):
+        settings["output_dir"] = str((config_path.parent / settings["output_dir"]).resolve())
+    return check_settings(settings)
+
+
+########################################################################################################################
+# Case study and validation
+########################################################################################################################
+
+@dataclasses.dataclass
+class EnvelopePlan:
+    """Settings resolved against the case study."""
+    nodes: list[str]
+    hub: str
+    hub_node: str
+    p_min: float | None  # MW
+    p_max: float | None  # MW
+    test_run: bool
+
+
+def load_case_study(settings: dict) -> CaseStudy:
+    folder = Path(settings["case_study"])
+    if not (folder / "Global_Parameters.xlsx").is_file():
+        raise EnvelopeError("DATA_ERROR", f"'{folder}' is not a LEGO case study (Global_Parameters.xlsx missing)")
+    try:
+        cs = CaseStudy(str(folder) + os.sep)
+    except Exception as e:
+        raise EnvelopeError("DATA_ERROR", f"Could not load case study '{folder}': {e}")
+
+    k_start, k_end = settings["time"]["k_start"], settings["time"]["k_end"]
+    if k_start is not None:
+        ks = sorted(cs.dPower_Demand.index.get_level_values("k").unique())
+        unknown = [k for k in (k_start, k_end) if k not in ks]
+        if unknown:
+            raise EnvelopeError("DATA_ERROR", f"Unknown timestep(s) {', '.join(unknown)} (available: {ks[0]} to {ks[-1]})")
+        if k_start > k_end:
+            raise EnvelopeError("SETTINGS_ERROR", f"time: k_start ({k_start}) must not be after k_end ({k_end})")
+        printer.information(f"Test run: limiting timesteps to {k_start} - {k_end}")
+        cs.filter_timesteps(k_start, k_end, True, False)
+    return cs
+
+
+def validate_against_case_study(settings: dict, cs: CaseStudy) -> EnvelopePlan:
+    """Checks the settings against the case study and resolves the nodes to compute; raises DATA_ERROR."""
+    if cs.dPower_Parameters["pEnableSOCP"]:
+        raise EnvelopeError("DATA_ERROR", "Case study uses SOCP; operating envelopes support the DC power flow only")
+    if not cs.dPower_Parameters["pEnablePowerImportExport"]:
+        raise EnvelopeError("DATA_ERROR", "Import/export is disabled (pEnablePowerImportExport), but a balancing hub is required")
+    if len(cs.dGlobal_Scenarios.index) > 1:
+        raise EnvelopeError("DATA_ERROR", "Case study has several scenarios; operating envelopes support a single scenario only")
+
+    if not any(cs.dPower_Parameters[module] for module in ("pEnableThermalGen", "pEnableVRES", "pEnableStorage")):
+        # Without generation, the hubs are the only source: net exports cannot be supplied (vPNS only reduces demand)
+        total_import = cs.dPower_ImportExport["ImpExpMaximum"].groupby(level=["rp", "k"]).sum() / cs.power_scaling_factor
+        net_export = total_import[total_import < -1e-6]
+        if not net_export.empty:
+            rp, k = net_export.index[0]
+            raise EnvelopeError("DATA_ERROR", f"In {len(net_export)} timestep(s) the hubs export more power in total than they import (first: {rp}/{k}, up to {-net_export.min():.1f} MW), "
+                                              f"but no generation is enabled (pEnableThermalGen, pEnableVRES, pEnableStorage) - the base case would be infeasible",
+                                {"timesteps": [f"{rp}/{k}" for rp, k in net_export.index[:20]]})
+
+    connections = cs.dPower_ImportExport.reset_index()[["hub", "i"]].drop_duplicates()
+    hub = settings["balancing"]["hub"]
+    hub_nodes = connections.loc[connections["hub"] == hub, "i"].tolist()
+    if not hub_nodes:
+        raise EnvelopeError("DATA_ERROR", f"Balancing hub '{hub}' does not exist", {"hubs": sorted(connections["hub"].unique().tolist())})
+    if len(hub_nodes) != 1:
+        raise EnvelopeError("DATA_ERROR", f"Balancing hub '{hub}' must be connected to exactly one node (connected to {', '.join(hub_nodes)})")
+    hub_node = hub_nodes[0]
+
+    buses = cs.dPower_BusInfo.index.tolist()
+    mode = settings["nodes"]["mode"]
+    match mode:
+        case "single" | "list":
+            nodes = list(dict.fromkeys(settings["nodes"]["list"]))  # Remove duplicates, keep order
+            unknown = [node for node in nodes if node not in buses]
+            if unknown:
+                raise EnvelopeError("DATA_ERROR", f"Unknown node(s): {', '.join(unknown)}")
+            if hub_node in nodes:
+                raise EnvelopeError("DATA_ERROR", f"Node '{hub_node}' connects the balancing hub '{hub}' and cannot have an envelope")
+        case "all":
+            nodes = [node for node in buses if node != hub_node]
+        case "zoi":
+            nodes = [node for node in cs.dPower_BusInfo.index[cs.dPower_BusInfo["zoi"] == 1] if node != hub_node]
+            if not nodes:
+                raise EnvelopeError("DATA_ERROR", "No node in the zone of interest (zoi = 1 in Power_BusInfo)")
+
+    p_min, p_max = settings["balancing"]["p_min"], settings["balancing"]["p_max"]
+    profile = cs.dPower_ImportExport.xs(hub, level="hub")[["ImpExpMinimum", "ImpExpMaximum"]] / cs.power_scaling_factor  # MW
+    for limit, column, violated in ((p_min, "ImpExpMinimum", lambda values: values < p_min - 1e-9),
+                                    (p_max, "ImpExpMaximum", lambda values: values > p_max + 1e-9)):
+        if limit is None:
+            continue
+        violations = profile[column][violated(profile[column])]
+        if not violations.empty:
+            _, rp, k = violations.index[0]
+            raise EnvelopeError("DATA_ERROR", f"Profile of balancing hub '{hub}' ({violations.iloc[0]:.3f} MW at {rp}/{k}) lies outside its limits [{p_min}, {p_max}] MW",
+                                {"violations": int(len(violations))})
+
+    return EnvelopePlan(nodes=nodes, hub=hub, hub_node=hub_node, p_min=p_min, p_max=p_max, test_run=settings["time"]["k_start"] is not None)
+
+
+def check_solver(solver_name: str) -> None:
+    if solver_name.lower() in ("gurobi", "gurobi_persistent"):
+        try:
+            import gurobipy
+        except ImportError:
+            raise EnvelopeError("SOLVER_NOT_AVAILABLE", "Solver 'gurobi' is not installed (gurobipy missing)")
+        try:
+            gurobipy.Env().dispose()  # Fails without a valid license
+        except gurobipy.GurobiError as e:
+            raise EnvelopeError("LICENSE_ERROR", f"Gurobi cannot be used: {e}")
+    elif not pyo.SolverFactory(solver_name).available(exception_flag=False):
+        raise EnvelopeError("SOLVER_NOT_AVAILABLE", f"Solver '{solver_name}' is not available")
+
+
+########################################################################################################################
+# Base case
+########################################################################################################################
+
+def _infeasible_constraints(model: pyo.ConcreteModel, limit: int = 20) -> list[str]:
+    messages = []
+
+    class Collector(logging.Handler):
+        def emit(self, record):
+            messages.append(record.getMessage())
+
+    logger = logging.getLogger("pyomo.util.infeasible")
+    handler, previous_level = Collector(), logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        log_infeasible_constraints(model, logger=logger, log_expression=False)
+    except Exception as e:  # Values may be missing after an infeasible solve
+        messages.append(f"Could not evaluate constraints: {e}")
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous_level)
+    return messages[:limit]
+
+
+def solve_base_case(cs: CaseStudy, solver_name: str, solver_options: dict) -> pyo.ConcreteModel:
+    lego = LEGO(cs)
+    model, timing = lego.build_model()
+    printer.information(f"Building base case took {timing:.1f} seconds")
+    results, timing, objective_value = lego.solve_model(solver_name=solver_name, solver_options=solver_options)
+    printer.information(f"Solving base case took {timing:.1f} seconds")
+
+    condition = results.solver.termination_condition
+    match condition:
+        case pyo.TerminationCondition.optimal:
+            printer.success(f"Base case optimal, objective {objective_value:.4f}")
+            return model
+        case pyo.TerminationCondition.infeasible | pyo.TerminationCondition.infeasibleOrUnbounded:
+            raise EnvelopeError("INFEASIBLE", f"Base case is infeasible (solver: {condition})", {"constraints": _infeasible_constraints(model)})
+        case pyo.TerminationCondition.unbounded:
+            raise EnvelopeError("UNBOUNDED", "Base case is unbounded")
+        case pyo.TerminationCondition.maxTimeLimit:
+            raise EnvelopeError("TIME_LIMIT", "Base case reached the time limit without an optimal solution")
+        case _:
+            raise EnvelopeError("INTERNAL", f"Base case terminated with condition '{condition}'")
+
+
+@dataclasses.dataclass
+class BaseCase:
+    """Values of the solved base case needed for the envelopes (power in MW)."""
+    timesteps: list[tuple[str, str]]
+    lines: list[tuple[str, str, str]]  # Lines in operation (existing lines and candidate lines with investment)
+    pmax: np.ndarray  # Capacity per line: pPmax, for candidate lines times their (possibly relaxed) investment
+    line_flows: np.ndarray  # Lines x timesteps
+    nodes: dict[str, dict[str, np.ndarray]]  # Node -> p_base, demand, pns, eps, imp_exp (each per timestep)
+
+
+def collect_base_case(model: pyo.ConcreteModel, scale: float) -> BaseCase:
+    timesteps = [(rp, k) for rp in model.rp for k in model.k]
+    lines, capacity = [], []
+    for line in model.la:
+        share = 1.0 if line in model.le else pyo.value(model.vLineInvest[line])  # Fractional if integer variables are relaxed (rMIP)
+        if share > 1e-6:
+            lines.append(line)
+            capacity.append(pyo.value(model.pPmax[line]) * share)
+    flows = np.array([[pyo.value(model.vLineP[rp, k, i, j, c]) for rp, k in timesteps] for i, j, c in lines], dtype=float).reshape(len(lines), len(timesteps)) / scale
+    pmax = np.array(capacity, dtype=float) / scale
+
+    def series(component, node) -> np.ndarray:
+        return np.array([pyo.value(component[rp, k, node]) for rp, k in timesteps], dtype=float) / scale
+
+    imp_exp = {node: np.zeros(len(timesteps)) for node in model.i}
+    if hasattr(model, "vImpExp"):
+        for hub, node in model.hubConnections:
+            imp_exp[node] += np.array([pyo.value(model.vImpExp[rp, k, hub, node]) for rp, k in timesteps], dtype=float) / scale
+
+    nodes = {}
+    for node in model.i:
+        outgoing = [index for index, (i, _, _) in enumerate(lines) if i == node]
+        incoming = [index for index, (_, j, _) in enumerate(lines) if j == node]
+        nodes[node] = {
+            "p_base": flows[outgoing].sum(axis=0) - flows[incoming].sum(axis=0),  # Net injection into the network
+            "demand": series(model.pDemandP, node),
+            "pns": series(model.vPNS, node),
+            "eps": series(model.vEPS, node),
+            "imp_exp": imp_exp[node],
+        }
+    return BaseCase(timesteps=timesteps, lines=lines, pmax=pmax, line_flows=flows, nodes=nodes)
+
+
+########################################################################################################################
+# Envelope model
+########################################################################################################################
+
+@dataclasses.dataclass
+class BoundResult:
+    status: str  # optimal | unbounded | infeasible | error
+    values: np.ndarray | None = None  # MW per timestep
+    hub_exchange: np.ndarray | None = None  # MW per timestep
+    line_flows: np.ndarray | None = None  # MW, lines x timesteps
+    limits: list[str | None] | None = None  # Limiting element per timestep
+
+
+def _status_of(condition) -> str:
+    match condition:
+        case pyo.TerminationCondition.optimal:
+            return "optimal"
+        case pyo.TerminationCondition.unbounded | pyo.TerminationCondition.infeasibleOrUnbounded:
+            return "unbounded"
+        case pyo.TerminationCondition.infeasible:
+            return "infeasible"
+        case _:
+            return "error"
+
+
+class _GurobiBackend:
+    """Persistent Gurobi instance; only changed variables and the objective are updated between solves."""
+
+    def __init__(self, model: pyo.ConcreteModel, options: dict):
+        self.optimizer = pyo.SolverFactory("gurobi_persistent")
+        for option_name, option_value in options.items():
+            self.optimizer.options[option_name] = option_value
+        self.optimizer.set_instance(model)
+
+    def update_vars(self, variables: list) -> None:
+        for variable in variables:
+            self.optimizer.update_var(variable)
+
+    def solve(self, objective: pyo.Objective):
+        self.optimizer.set_objective(objective)
+        return self.optimizer.solve(load_solutions=False, tee=False).solver.termination_condition
+
+    def load(self, variables: list) -> None:
+        self.optimizer.load_vars(variables)
+
+
+class _GenericBackend:
+    """Any Pyomo solver; APPSI solvers (used for HiGHS) detect changes of the model on their own."""
+
+    def __init__(self, model: pyo.ConcreteModel, solver_name: str, options: dict):
+        self.model = model
+        self.optimizer = pyo.SolverFactory({"highs": "appsi_highs"}.get(solver_name.lower(), solver_name))
+        for option_name, option_value in options.items():
+            self.optimizer.options[option_name] = option_value
+        self.results = None
+
+    def update_vars(self, variables: list) -> None:
+        pass
+
+    def solve(self, objective: pyo.Objective):
+        self.results = self.optimizer.solve(self.model, load_solutions=False)
+        return self.results.solver.termination_condition
+
+    def load(self, variables: list) -> None:
+        if hasattr(self.optimizer, "load_vars"):
+            self.optimizer.load_vars(variables)
+        else:
+            self.model.solutions.load_from(self.results)
+
+
+class EnvelopeModel:
+    """Turns the solved base-case model (in place) into the envelope LP and solves it per node and bound."""
+
+    def __init__(self, model: pyo.ConcreteModel, base: BaseCase, plan: EnvelopePlan, scale: float, solver_name: str, solver_options: dict):
+        self.model, self.base, self.plan, self.scale = model, base, plan, scale
+
+        # Fix the base-case dispatch; only the network state stays free: line flows, voltage angles (except the slack
+        # angle) and the overload of soft line limits, so that lines can be loaded up to their hard limit pPmax
+        for variable in model.component_objects(pyo.Var, active=True):
+            if variable.name in NETWORK_STATE_VARIABLES:
+                continue
+            for data in variable.values():
+                if not data.fixed:
+                    data.fix(data.value if data.value is not None else 0.0)
+
+        # The balancing hub absorbs the additional power within its limits
+        self.hub_vars = [model.vImpExp[rp, k, plan.hub, plan.hub_node] for rp, k in base.timesteps]
+        lower = None if plan.p_min is None else plan.p_min * scale
+        upper = None if plan.p_max is None else plan.p_max * scale
+        for data in self.hub_vars:
+            data.unfix()
+            data.setlb(lower)
+            data.setub(upper)
+
+        # Additional injection per node, bounded to zero until the node is computed. Bounds instead of fixing, because
+        # persistent solvers substitute fixed variables by their value in constraints, so unfixing them later has no effect.
+        model.vOE = pyo.Var(model.rp, model.k, plan.nodes, bounds=(0.0, 0.0), initialize=0.0, doc="Additional injection at node for the operating envelope")
+        for rp, k in base.timesteps:
+            for node in plan.nodes:
+                model.eDC_BalanceP_expr[rp, k, node] += model.vOE[rp, k, node]
+
+        model.objective.deactivate()
+        model.oeObjective = pyo.Objective(expr=0.0, sense=pyo.maximize, doc="Total additional injection at the active node")
+        if hasattr(model, "dual"):
+            model.del_component(model.dual)
+        TransformationFactory("core.relax_integer_vars").apply_to(model)  # All integer variables are fixed, keep it an LP
+
+        self.line_vars = [model.vLineP[rp, k, i, j, c] for i, j, c in base.lines for rp, k in base.timesteps]
+        start_time = time.time()
+        if solver_name.lower() in ("gurobi", "gurobi_persistent"):
+            self.backend = _GurobiBackend(model, solver_options)
+        else:
+            self.backend = _GenericBackend(model, solver_name, solver_options)
+        printer.information(f"Preparing envelope model took {time.time() - start_time:.1f} seconds")
+
+    def compute(self, node: str):
+        """Yields (bound, BoundResult) for the upper and the lower envelope of the node."""
+        model, timesteps = self.model, self.base.timesteps
+        oe_vars = [model.vOE[rp, k, node] for rp, k in timesteps]
+        for data in oe_vars:
+            data.setlb(None)
+            data.setub(None)
+        self.backend.update_vars(oe_vars)
+        model.oeObjective.set_value(pyo.quicksum(oe_vars))
+        try:
+            for bound in BOUNDS:
+                model.oeObjective.sense = pyo.maximize if bound == "max" else pyo.minimize
+                start_time = time.time()
+                status = _status_of(self.backend.solve(model.oeObjective))
+                if status != "optimal":
+                    printer.warning(f"Envelope '{bound}' of node {node}: {status}")
+                    yield bound, BoundResult(status=status)
+                    continue
+                self.backend.load(oe_vars + self.hub_vars + self.line_vars)
+                values = np.array([data.value for data in oe_vars], dtype=float) / self.scale
+                hub_exchange = np.array([data.value for data in self.hub_vars], dtype=float) / self.scale
+                flows = np.array([data.value for data in self.line_vars], dtype=float).reshape(len(self.base.lines), len(timesteps)) / self.scale
+                printer.information(f"Envelope '{bound}' of node {node}: {values.min():.2f} to {values.max():.2f} MW ({time.time() - start_time:.1f} seconds)")
+                yield bound, BoundResult(status=status, values=values, hub_exchange=hub_exchange, line_flows=flows, limits=self._limits(flows, hub_exchange))
+        finally:
+            for data in oe_vars:
+                data.setlb(0.0)
+                data.setub(0.0)
+            self.backend.update_vars(oe_vars)
+
+    def _limits(self, flows: np.ndarray, hub_exchange: np.ndarray) -> list[str | None]:
+        """Limiting element per timestep: 'hub' if the balancing hub is at a limit, otherwise the most loaded line at its limit."""
+        with np.errstate(divide="ignore", invalid="ignore"):
+            loading = np.where(self.base.pmax[:, None] > 0, np.abs(flows) / self.base.pmax[:, None], 0.0)
+        most_loaded = loading.argmax(axis=0)
+        line_at_limit = loading[most_loaded, np.arange(loading.shape[1])] >= 1 - LIMIT_TOLERANCE
+        hub_at_limit = np.zeros(len(hub_exchange), dtype=bool)
+        for limit in (self.plan.p_min, self.plan.p_max):
+            if limit is not None:
+                hub_at_limit |= np.abs(hub_exchange - limit) <= LIMIT_TOLERANCE * max(1.0, abs(limit))
+        line_ids = ["|".join(line) for line in self.base.lines]
+        return ["hub" if hub else (line_ids[index] if at_limit else None) for hub, index, at_limit in zip(hub_at_limit, most_loaded, line_at_limit)]
+
+
+########################################################################################################################
+# Output
+########################################################################################################################
+
+def _now() -> str:
+    return datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def lego_commit() -> str | None:
+    try:
+        return subprocess.run(["git", "rev-parse", "HEAD"], cwd=Path(__file__).parent, capture_output=True, text=True, check=True).stdout.strip()
+    except (OSError, subprocess.CalledProcessError):
+        return None
+
+
+class StatusWriter:
+    """Keeps status.json up to date; written atomically so that readers never see a partial file."""
+
+    def __init__(self, path: Path, run_id: str):
+        self.path = path
+        self.status = {"schema_version": SCHEMA_VERSION, "run_id": run_id, "state": "running", "phase": "validate", "done": 0, "total": 0,
+                       "current_node": None, "failed_nodes": [], "started": _now(), "updated": None, "error": None}
+        self.update()
+
+    def update(self, **fields) -> None:
+        self.status.update(fields, updated=_now())
+        temporary = self.path.with_name(self.path.name + ".tmp")
+        temporary.write_text(json.dumps(self.status, indent=2), encoding="utf-8")
+        for attempt in range(20):  # On Windows, replacing fails while a reader has the file open
+            try:
+                os.replace(temporary, self.path)
+                return
+            except PermissionError:
+                time.sleep(0.05)
+        printer.warning(f"Could not update '{self.path}'")
+
+
+def write_run_yml(path: Path, settings: dict, run_info: dict) -> None:
+    content = {**settings, "run": run_info}
+    path.write_text(yaml.safe_dump(content, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+
+def _blob(values: np.ndarray) -> bytes:
+    return np.asarray(values, dtype="<f4").tobytes()
+
+
+class EnvelopeWriter:
+    """Writes envelopes.sqlite; results are committed after every node so that partial results survive a cancellation."""
+
+    SCHEMA = """
+        CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
+        CREATE TABLE timestep (idx INTEGER PRIMARY KEY, rp TEXT, k TEXT);
+        CREATE TABLE time_index (p TEXT PRIMARY KEY, rp TEXT, k TEXT);
+        CREATE TABLE line (i TEXT, j TEXT, c TEXT, pmax REAL, PRIMARY KEY (i, j, c));
+        CREATE TABLE base_node (node TEXT, rp TEXT, k TEXT, p_base REAL, demand REAL, pns REAL, eps REAL, imp_exp REAL, PRIMARY KEY (node, rp, k));
+        CREATE TABLE base_line_flow (i TEXT, j TEXT, c TEXT, flow BLOB, PRIMARY KEY (i, j, c));
+        CREATE TABLE envelope (node TEXT, rp TEXT, k TEXT, p_base REAL, p_min REAL, p_max REAL, status_min TEXT, status_max TEXT, limit_min TEXT, limit_max TEXT, PRIMARY KEY (node, rp, k));
+        CREATE TABLE balancing_exchange (node TEXT, bound TEXT, p_hub BLOB, PRIMARY KEY (node, bound));
+        CREATE TABLE envelope_line_flow (node TEXT, bound TEXT, i TEXT, j TEXT, c TEXT, flow BLOB, PRIMARY KEY (node, bound, i, j, c));
+    """
+
+    def __init__(self, path: Path):
+        if path.exists():
+            path.unlink()
+        self.connection = sqlite3.connect(path)
+        self.connection.executescript(self.SCHEMA)
+
+    def write_meta(self, **values) -> None:
+        self.connection.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", [(key, None if value is None else str(value)) for key, value in values.items()])
+        self.connection.commit()
+
+    def write_base(self, base: BaseCase, hindex) -> None:
+        c = self.connection
+        c.executemany("INSERT INTO timestep VALUES (?, ?, ?)", [(index, rp, k) for index, (rp, k) in enumerate(base.timesteps)])
+        c.executemany("INSERT INTO time_index VALUES (?, ?, ?)", [(str(p), str(rp), str(k)) for p, rp, k in hindex])
+        c.executemany("INSERT INTO line VALUES (?, ?, ?, ?)", [(i, j, cc, float(pmax)) for (i, j, cc), pmax in zip(base.lines, base.pmax)])
+        c.executemany("INSERT INTO base_line_flow VALUES (?, ?, ?, ?)", [(i, j, cc, _blob(flows)) for (i, j, cc), flows in zip(base.lines, base.line_flows)])
+        for node, values in base.nodes.items():
+            c.executemany("INSERT INTO base_node VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+                          [(node, rp, k, *(float(values[name][index]) for name in ("p_base", "demand", "pns", "eps", "imp_exp"))) for index, (rp, k) in enumerate(base.timesteps)])
+        c.commit()
+
+    def write_node(self, node: str, base: BaseCase, results: dict[str, BoundResult], line_flows: str) -> None:
+        c = self.connection
+        upper, lower = results["max"], results["min"]
+        p_base = base.nodes[node]["p_base"]
+
+        def value(result: BoundResult, index: int):
+            return None if result.values is None else float(result.values[index])
+
+        def limit(result: BoundResult, index: int):
+            return None if result.limits is None else result.limits[index]
+
+        c.executemany("INSERT INTO envelope VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                      [(node, rp, k, float(p_base[index]), value(lower, index), value(upper, index), lower.status, upper.status, limit(lower, index), limit(upper, index))
+                       for index, (rp, k) in enumerate(base.timesteps)])
+        for bound, result in results.items():
+            if result.hub_exchange is not None:
+                c.execute("INSERT INTO balancing_exchange VALUES (?, ?, ?)", (node, bound, _blob(result.hub_exchange)))
+            if result.line_flows is None or line_flows == "none":
+                continue
+            line_ids = ["|".join(line) for line in base.lines]
+            limiting = set(result.limits)
+            c.executemany("INSERT INTO envelope_line_flow VALUES (?, ?, ?, ?, ?, ?)",
+                          [(node, bound, i, j, cc, _blob(flows)) for (i, j, cc), line_id, flows in zip(base.lines, line_ids, result.line_flows)
+                           if line_flows == "all" or line_id in limiting])
+        c.commit()
+
+    def close(self) -> None:
+        self.connection.close()
+
+
+########################################################################################################################
+# Run
+########################################################################################################################
+
+def _run_id(hub: str) -> str:
+    return f"{datetime.datetime.now():%Y-%m-%d_%H%M%S}_{re.sub(r'[^A-Za-z0-9_-]', '_', hub)}"
+
+
+def compute_envelopes(settings: dict, output_dir: Path, status: StatusWriter, run_info: dict) -> None:
+    status.update(phase="load")
+    cs = load_case_study(settings)
+    plan = validate_against_case_study(settings, cs)
+    solver_name = settings["solver"]["name"] or cs.dGlobal_Parameters["pSolver"]
+    solver_options = settings["solver"]["options"]
+    check_solver(solver_name)
+    run_info.update(solver=solver_name, test_run=plan.test_run, nodes=plan.nodes)
+    write_run_yml(output_dir / "run.yml", settings, run_info)
+    printer.information(f"Computing envelopes for {len(plan.nodes)} node(s), balancing hub '{plan.hub}' at node '{plan.hub_node}'")
+
+    status.update(phase="base")
+    model = solve_base_case(cs, solver_name, solver_options)
+    scale = cs.power_scaling_factor
+    base = collect_base_case(model, scale)
+    if settings["output"]["base_sqlite"]:
+        start_time = time.time()
+        SQLiteWriter.model_to_sqlite(model, str(output_dir / "base.sqlite"))
+        printer.information(f"Writing base.sqlite took {time.time() - start_time:.1f} seconds")
+
+    writer = EnvelopeWriter(output_dir / "envelopes.sqlite")
+    try:
+        writer.write_meta(schema_version=SCHEMA_VERSION, run_id=run_info["run_id"], lego_commit=run_info["lego_commit"], balancing_hub=plan.hub, balancing_node=plan.hub_node)
+        writer.write_base(base, cs.dPower_Hindex.reset_index()[["p", "rp", "k"]].itertuples(index=False))
+
+        status.update(phase="build")
+        envelope_model = EnvelopeModel(model, base, plan, scale, solver_name, solver_options)
+
+        status.update(phase="envelope", total=2 * len(plan.nodes))
+        done, failed_nodes = 0, []
+        for node in plan.nodes:
+            status.update(current_node=node)
+            results = {}
+            for bound, result in envelope_model.compute(node):
+                results[bound] = result
+                done += 1
+                status.update(done=done)
+            if any(result.status != "optimal" for result in results.values()):
+                failed_nodes.append(node)
+                status.update(failed_nodes=failed_nodes)
+            writer.write_node(node, base, results, settings["output"]["line_flows"])
+        status.update(phase="write", current_node=None)
+    finally:
+        writer.close()
+
+
+def main(argv: list[str] = None) -> int:
+    for stream in (sys.stdout, sys.stderr):  # Output may be redirected to a file with a non-UTF-8 default encoding
+        if hasattr(stream, "reconfigure"):
+            stream.reconfigure(encoding="utf-8", errors="replace")
+
+    parser = argparse.ArgumentParser(description="Computes operating envelopes for a LEGO case study")
+    parser.add_argument("--config", required=True, help="Settings file (YAML)")
+    parser.add_argument("--output", help="Output folder (overrides 'output_dir' of the settings)")
+    parser.add_argument("--validate", action="store_true", help="Only check settings and case study, compute and write nothing")
+    args = parser.parse_args(argv)
+
+    status, run_info, settings, output_dir = None, None, None, None
+    if args.output and not args.validate:  # Report even errors in the settings file to the caller
+        output_dir = Path(args.output).resolve()
+        output_dir.mkdir(parents=True, exist_ok=True)
+        status = StatusWriter(output_dir / "status.json", output_dir.name)
+    try:
+        settings = load_settings(args.config)
+        if args.validate:
+            plan = validate_against_case_study(settings, load_case_study(settings))
+            printer.success(f"Settings are valid: {len(plan.nodes)} node(s), balancing hub '{plan.hub}' at node '{plan.hub_node}'")
+            return 0
+
+        if output_dir is None:
+            output_dir = Path(settings["output_dir"]) if settings["output_dir"] else Path(settings["case_study"]) / "results" / _run_id(settings["balancing"]["hub"])
+            output_dir.mkdir(parents=True, exist_ok=True)
+            status = StatusWriter(output_dir / "status.json", output_dir.name)
+        run_info = {"run_id": output_dir.name, "created": status.status["started"], "finished": None, "state": "running",
+                    "lego_commit": lego_commit(), "solver": None, "test_run": settings["time"]["k_start"] is not None, "nodes": None}
+        write_run_yml(output_dir / "run.yml", settings, run_info)
+
+        compute_envelopes(settings, output_dir, status, run_info)
+
+        status.update(state="finished")
+        run_info.update(state="finished", finished=_now())
+        write_run_yml(output_dir / "run.yml", settings, run_info)
+        printer.success(f"Operating envelopes written to '{output_dir}'")
+        return 0
+    except (EnvelopeError, KeyboardInterrupt, Exception) as e:
+        if isinstance(e, KeyboardInterrupt):
+            error = EnvelopeError("CANCELLED", "Cancelled by user")
+        elif isinstance(e, EnvelopeError):
+            error = e
+        else:
+            error = EnvelopeError("INTERNAL", f"{type(e).__name__}: {e}", {"traceback": traceback.format_exc()})
+            printer.error(traceback.format_exc())
+        printer.error(f"{error.code}: {error.message}")
+        state = "cancelled" if error.code == "CANCELLED" else "failed"
+        if status is not None:
+            status.update(state=state, error=error.to_dict())
+        if run_info is not None and output_dir is not None:
+            run_info.update(state=state, finished=_now())
+            write_run_yml(output_dir / "run.yml", settings, run_info)
+        return error.exit_code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

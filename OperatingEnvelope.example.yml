@@ -1,0 +1,25 @@
+# Settings for OperatingEnvelope.py (see OperatingEnvelope.md)
+schema_version: 1
+case_study: data/example  # Case study folder (relative to this file or absolute)
+output_dir: null          # Default: <case_study>/results/<run_id>
+
+nodes:
+  mode: single            # single | list | all | zoi (the node of the balancing hub is never included)
+  list: [Node_3]          # For 'single' (exactly one node) and 'list'
+
+balancing:
+  hub: Hub_CH             # The only hub that absorbs the additional power; all other hubs keep their profiles
+  p_min: null             # MW, lower limit of the hub exchange; null = unlimited
+  p_max: null             # MW, upper limit; positive = import from the hub into its node
+
+time:                     # Test runs only; both null = whole case study
+  k_start: null           # e.g. k0001
+  k_end: null             # e.g. k0012
+
+solver:
+  name: null              # null = pSolver of Global_Parameters.xlsx
+  options: {}             # Passed to the solver, e.g. {TimeLimit: 3600}
+
+output:
+  line_flows: limiting    # all | limiting | none
+  base_sqlite: false      # Also write the complete base case with SQLiteWriter (slow for 8760 timesteps)

@@ -75,7 +75,7 @@ class LEGO:
 
         return self.model, self.timings["model_building"]
 
-    def solve_model(self, model_type: ModelType = ModelType.DETERMINISTIC, solver_name: str = None, already_solved_ok=False) -> (pyomo.opt.results.results_.SolverResults, float, float):
+    def solve_model(self, model_type: ModelType = ModelType.DETERMINISTIC, solver_name: str = None, already_solved_ok=False, solver_options: dict = None) -> (pyomo.opt.results.results_.SolverResults, float, float):
         if not already_solved_ok and self.results is not None:
             raise RuntimeError("Model already solved, please set already_solved_ok to True if that's intentional")
 
@@ -105,6 +105,8 @@ class LEGO:
                         optimizer.options['MIPGap'] = self.model.pMIPGap
                     if getattr(self.model, 'pWorkLimit', None) is not None:
                         optimizer.options['WorkLimit'] = self.model.pWorkLimit
+                    for option_name, option_value in (solver_options or {}).items():  # Options given by the caller take precedence
+                        optimizer.options[option_name] = option_value
                     try:
                         results = optimizer.solve(tee=True)
                     except Exception as e:
@@ -130,6 +132,8 @@ class LEGO:
                         printer.warning(f"Could not extract MIP gap from Gurobi: {e}")
                 else:
                     optimizer = pyo.SolverFactory(solver_name)
+                    for option_name, option_value in (solver_options or {}).items():
+                        optimizer.options[option_name] = option_value
                     try:
                         results = optimizer.solve(self.model, tee=True)
                     except Exception as e:
