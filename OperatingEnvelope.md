@@ -109,7 +109,7 @@ Time series stored as `BLOB` are little-endian `float32` arrays ordered by `time
 | `timestep` | `idx`, `rp`, `k` | `idx` |
 | `time_index` | `p`, `rp`, `k` (hours of `Power_Hindex`) | `p` |
 | `line` | `i`, `j`, `c`, `pmax` (capacity in operation) | `(i, j, c)` |
-| `base_node` | `node`, `rp`, `k`, `p_base`, `demand`, `pns`, `eps`, `imp_exp` | `(node, rp, k)` |
+| `base_node` | `node`, `rp`, `k`, `p_base`, `demand`, `pns`, `eps`, `imp_exp`, `generation`, `storage` | `(node, rp, k)` |
 | `base_line_flow` | `i`, `j`, `c`, `flow` (BLOB) | `(i, j, c)` |
 | `envelope` | `node`, `rp`, `k`, `p_base`, `p_min`, `p_max`, `status_min`, `status_max`, `limit_min`, `limit_max` | `(node, rp, k)` |
 | `balancing_exchange` | `node`, `bound` (`min` \| `max`), `p_hub` (BLOB) | `(node, bound)` |
@@ -117,7 +117,9 @@ Time series stored as `BLOB` are little-endian `float32` arrays ordered by `time
 
 - `p_min` / `p_max`: additional power relative to the base case (`p_min ≤ 0 ≤ p_max`); absolute range of the net
   injection: `p_base + p_min` to `p_base + p_max`.
-- `p_base`: net injection of the node in the base case (outgoing minus incoming line flows).
+- `p_base`: net injection of the node in the base case (outgoing minus incoming line flows). In `base_node` it
+  balances as `p_base = generation - storage - demand + pns - eps + imp_exp` (`generation`: all generators incl.
+  storage discharge, `storage`: storage charging, `imp_exp`: all hubs at the node).
 - `status_*`: `optimal` \| `unbounded` \| `infeasible` \| `error`; values are `NULL` unless optimal.
 - `limit_*`: limiting element at the bound: `hub` if the balancing hub is at a limit, otherwise the most loaded line
   at its capacity as `i|j|c`, `NULL` if none.

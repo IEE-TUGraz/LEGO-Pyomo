@@ -197,3 +197,12 @@ def test_validate_only_writes_nothing(tmp_path, case_study):
 
     assert oe.main(["--config", str(config), "--validate"]) == 0
     assert sorted(path.name for path in tmp_path.iterdir()) == ["settings.yml"]
+
+
+def test_base_node_balance_closes(example_run):
+    with sqlite3.connect(example_run / "envelopes.sqlite") as connection:
+        rows = np.array(connection.execute("SELECT p_base, generation, storage, demand, pns, eps, imp_exp FROM base_node").fetchall(), dtype=float)
+    p_base, generation, storage, demand, pns, eps, imp_exp = rows.T
+
+    assert generation.max() > 0 and storage.max() > 0  # data/example has generators and storage
+    assert np.allclose(p_base, generation - storage - demand + pns - eps + imp_exp, atol=1e-6)

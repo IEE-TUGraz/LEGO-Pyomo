@@ -382,7 +382,10 @@ class BaseCase:
     lines: list[tuple[str, str, str]]  # Lines in operation (existing lines and candidate lines with investment)
     pmax: np.ndarray  # Capacity per line: pPmax, for candidate lines times their (possibly relaxed) investment
     line_flows: np.ndarray  # Lines x timesteps
-    nodes: dict[str, dict[str, np.ndarray]]  # Node -> p_base, demand, pns, eps, imp_exp (each per timestep)
+    nodes: dict[str, dict[str, np.ndarray]]  # Node -> NODE_SERIES (each per timestep)
+
+
+NODE_SERIES = ("p_base", "demand", "pns", "eps", "imp_exp", "generation", "storage")  # Columns of base_node after the key
 
 
 def collect_base_case(model: pyo.ConcreteModel, scale: float) -> BaseCase:
@@ -399,10 +402,17 @@ def collect_base_case(model: pyo.ConcreteModel, scale: float) -> BaseCase:
     def series(component, node) -> np.ndarray:
         return np.array([pyo.value(component[rp, k, node]) for rp, k in timesteps], dtype=float) / scale
 
-    imp_exp = {node: np.zeros(len(timesteps)) for node in model.i}
-    if hasattr(model, "vImpExp"):
-        for hub, node in model.hubConnections:
-            imp_exp[node] += np.array([pyo.value(model.vImpExp[rp, k, hub, node]) for rp, k in timesteps], dtype=float) / scale
+    def per_node(component, pairs) -> dict[str, np.ndarray]:
+        """Sum of component[rp, k, element] over (element, node) pairs, per node; unused variables count as zero."""
+        totals = {node: np.zeros(len(timesteps)) for node in model.i}
+        for element, node in pairs:
+            totals[node] += np.array([pyo.value(component[rp, k, element], exception=False) or 0.0 for rp, k in timesteps], dtype=float) / scale
+        return totals
+
+    no_values = per_node(None, [])
+    imp_exp = per_node(model.vImpExp, [(connection, connection[1]) for connection in model.hubConnections]) if hasattr(model, "vImpExp") else no_values
+    generation = per_node(model.vGenP, list(model.gi))  # All generators incl. storage discharge
+    storage = per_node(model.vConsump, [(g, node) for g, node in model.gi if g in model.storageUnits]) if hasattr(model, "vConsump") else no_values
 
     nodes = {}
     for node in model.i:
@@ -414,6 +424,8 @@ def collect_base_case(model: pyo.ConcreteModel, scale: float) -> BaseCase:
             "pns": series(model.vPNS, node),
             "eps": series(model.vEPS, node),
             "imp_exp": imp_exp[node],
+            "generation": generation[node],
+            "storage": storage[node],  # Charging of storage units
         }
     return BaseCase(timesteps=timesteps, lines=lines, pmax=pmax, line_flows=flows, nodes=nodes)
 
@@ -631,7 +643,7 @@ class EnvelopeWriter:
         CREATE TABLE timestep (idx INTEGER PRIMARY KEY, rp TEXT, k TEXT);
         CREATE TABLE time_index (p TEXT PRIMARY KEY, rp TEXT, k TEXT);
         CREATE TABLE line (i TEXT, j TEXT, c TEXT, pmax REAL, PRIMARY KEY (i, j, c));
-        CREATE TABLE base_node (node TEXT, rp TEXT, k TEXT, p_base REAL, demand REAL, pns REAL, eps REAL, imp_exp REAL, PRIMARY KEY (node, rp, k));
+        CREATE TABLE base_node (node TEXT, rp TEXT, k TEXT, p_base REAL, demand REAL, pns REAL, eps REAL, imp_exp REAL, generation REAL, storage REAL, PRIMARY KEY (node, rp, k));
         CREATE TABLE base_line_flow (i TEXT, j TEXT, c TEXT, flow BLOB, PRIMARY KEY (i, j, c));
         CREATE TABLE envelope (node TEXT, rp TEXT, k TEXT, p_base REAL, p_min REAL, p_max REAL, status_min TEXT, status_max TEXT, limit_min TEXT, limit_max TEXT, PRIMARY KEY (node, rp, k));
         CREATE TABLE balancing_exchange (node TEXT, bound TEXT, p_hub BLOB, PRIMARY KEY (node, bound));
@@ -655,8 +667,8 @@ class EnvelopeWriter:
         c.executemany("INSERT INTO line VALUES (?, ?, ?, ?)", [(i, j, cc, float(pmax)) for (i, j, cc), pmax in zip(base.lines, base.pmax)])
         c.executemany("INSERT INTO base_line_flow VALUES (?, ?, ?, ?)", [(i, j, cc, _blob(flows)) for (i, j, cc), flows in zip(base.lines, base.line_flows)])
         for node, values in base.nodes.items():
-            c.executemany("INSERT INTO base_node VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                          [(node, rp, k, *(float(values[name][index]) for name in ("p_base", "demand", "pns", "eps", "imp_exp"))) for index, (rp, k) in enumerate(base.timesteps)])
+            c.executemany(f"INSERT INTO base_node VALUES (?, ?, ?, {', '.join('?' * len(NODE_SERIES))})",
+                          [(node, rp, k, *(float(values[name][index]) for name in NODE_SERIES)) for index, (rp, k) in enumerate(base.timesteps)])
         c.commit()
 
     def write_node(self, node: str, base: BaseCase, results: dict[str, BoundResult], line_flows: str) -> None:
