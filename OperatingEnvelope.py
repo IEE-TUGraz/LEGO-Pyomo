@@ -49,10 +49,13 @@ DEFAULT_SETTINGS = {
     "nodes": {"mode": "single", "list": []},
     "balancing": {"hub": None, "p_min": None, "p_max": None},
     "time": {"k_start": None, "k_end": None},
+    "envelope": {"method": "individual", "curtailment_cost": 0.5},
+    "network": {"max_line_loading": 1.0},
     "solver": {"name": None, "options": {}},
     "output": {"line_flows": "limiting", "base_sqlite": False},
 }
 NODE_MODES = ("single", "list", "all", "zoi")
+ENVELOPE_METHODS = ("individual", "joint")
 LINE_FLOW_OPTIONS = ("all", "limiting", "none")
 BOUNDS = ("max", "min")  # Upper envelope (max. injection) first, then lower envelope (max. withdrawal)
 EXIT_CODES = {
@@ -162,6 +165,18 @@ def check_settings(settings: dict) -> dict:
                 errors.append("time: k_start and k_end must either both be set or both be null")
             elif k_start is not None and not (isinstance(k_start, str) and isinstance(k_end, str)):
                 errors.append("time: k_start and k_end must be timestep names such as k0001")
+
+        envelope = settings.get("envelope")
+        if check_keys("envelope", envelope, DEFAULT_SETTINGS["envelope"]):
+            if envelope.get("method") not in ENVELOPE_METHODS:
+                errors.append(f"envelope.method: must be one of {', '.join(ENVELOPE_METHODS)}")
+            if not is_number(envelope.get("curtailment_cost")) or envelope["curtailment_cost"] <= 0:
+                errors.append("envelope.curtailment_cost: must be a number greater than 0")
+
+        network = settings.get("network")
+        if check_keys("network", network, DEFAULT_SETTINGS["network"]):
+            if not is_number(network.get("max_line_loading")) or not 0 < network["max_line_loading"] <= 1:
+                errors.append("network.max_line_loading: must be a number greater than 0 and at most 1")
 
         solver = settings.get("solver")
         if check_keys("solver", solver, DEFAULT_SETTINGS["solver"]):
@@ -443,6 +458,18 @@ class BoundResult:
     limits: list[str | None] | None = None  # Limiting element per timestep
 
 
+@dataclasses.dataclass
+class JointResult:
+    """Joint envelope of all nodes for one bound: one operating point per timestep that holds for all nodes at once."""
+    status: str
+    target: np.ndarray | None = None  # MW per timestep, common target (injection positive, withdrawal negative)
+    values: dict[str, np.ndarray] | None = None  # Node -> realised part of the target, MW (same sign)
+    reduction: dict[str, np.ndarray] | None = None  # Node -> artificial demand (max) or generation (min), MW (magnitude)
+    hub_exchange: np.ndarray | None = None
+    line_flows: np.ndarray | None = None
+    limits: list[str | None] | None = None
+
+
 def _status_of(condition) -> str:
     match condition:
         case pyo.TerminationCondition.optimal:
@@ -500,20 +527,46 @@ class _GenericBackend:
             self.model.solutions.load_from(self.results)
 
 
-class EnvelopeModel:
-    """Turns the solved base-case model (in place) into the envelope LP and solves it per node and bound."""
+def line_limits(base: BaseCase, max_line_loading: float) -> tuple[np.ndarray, np.ndarray]:
+    """Upper and lower flow limit per line and timestep (MW) for the envelopes.
 
-    def __init__(self, model: pyo.ConcreteModel, base: BaseCase, plan: EnvelopePlan, scale: float, solver_name: str, solver_options: dict):
+    Lines may be loaded up to max_line_loading of their capacity (e.g. 0.7 to approximate n-1 security). A line that
+    already exceeds this share in the base case may not be loaded further, so the base case stays a feasible point.
+    """
+    limit = max_line_loading * base.pmax[:, None]
+    return np.maximum(limit, base.line_flows), np.minimum(-limit, base.line_flows)
+
+
+class EnvelopeModel:
+    """Turns the solved base-case model (in place) into the envelope LP.
+
+    Individual envelopes (compute): one node at a time, all other nodes stay at the base case. Joint envelope
+    (compute_joint): all nodes share one injection target; where the network cannot take it, an artificial demand
+    (or generation for the lower envelope) reduces the injection at single nodes at a penalty.
+    """
+
+    def __init__(self, model: pyo.ConcreteModel, base: BaseCase, plan: EnvelopePlan, scale: float, solver_name: str, solver_options: dict,
+                 max_line_loading: float = 1.0, method: str = "individual", curtailment_cost: float = 0.5):
         self.model, self.base, self.plan, self.scale = model, base, plan, scale
+        self.method, self.curtailment_cost = method, curtailment_cost
 
         # Fix the base-case dispatch; only the network state stays free: line flows, voltage angles (except the slack
-        # angle) and the overload of soft line limits, so that lines can be loaded up to their hard limit pPmax
+        # angle) and the overload of soft line limits, so that lines can be loaded up to their limit
         for variable in model.component_objects(pyo.Var, active=True):
             if variable.name in NETWORK_STATE_VARIABLES:
                 continue
             for data in variable.values():
                 if not data.fixed:
                     data.fix(data.value if data.value is not None else 0.0)
+
+        # Line limits; tightened only below 100 %, otherwise the bounds of LEGO (pPmax, candidate lines via constraints) apply
+        self.upper_limit, self.lower_limit = line_limits(base, max_line_loading)
+        if max_line_loading < 1:
+            for index, (i, j, c) in enumerate(base.lines):
+                for position, (rp, k) in enumerate(base.timesteps):
+                    data = model.vLineP[rp, k, i, j, c]
+                    data.setlb(self.lower_limit[index, position] * scale)
+                    data.setub(self.upper_limit[index, position] * scale)
 
         # The balancing hub absorbs the additional power within its limits
         self.hub_vars = [model.vImpExp[rp, k, plan.hub, plan.hub_node] for rp, k in base.timesteps]
@@ -524,15 +577,29 @@ class EnvelopeModel:
             data.setlb(lower)
             data.setub(upper)
 
-        # Additional injection per node, bounded to zero until the node is computed. Bounds instead of fixing, because
-        # persistent solvers substitute fixed variables by their value in constraints, so unfixing them later has no effect.
-        model.vOE = pyo.Var(model.rp, model.k, plan.nodes, bounds=(0.0, 0.0), initialize=0.0, doc="Additional injection at node for the operating envelope")
-        for rp, k in base.timesteps:
-            for node in plan.nodes:
-                model.eDC_BalanceP_expr[rp, k, node] += model.vOE[rp, k, node]
+        # Bounds instead of fixing for variables that are switched between solves: persistent solvers substitute fixed
+        # variables by their value in constraints, so unfixing them later would have no effect
+        if method == "individual":
+            # Additional injection per node, bounded to zero until the node is computed
+            model.vOE = pyo.Var(model.rp, model.k, plan.nodes, bounds=(0.0, 0.0), initialize=0.0, doc="Additional injection at node for the operating envelope")
+            for rp, k in base.timesteps:
+                for node in plan.nodes:
+                    model.eDC_BalanceP_expr[rp, k, node] += model.vOE[rp, k, node]
+        else:
+            # Common target at all nodes, one per bound: injection ('max') or withdrawal ('min'), bounded to zero until
+            # its bound is computed. Where the network cannot take the target, an artificial demand ('max') or
+            # generation ('min') reduces it at single nodes.
+            model.vOETarget = pyo.Var(model.rp, model.k, BOUNDS, bounds=(0.0, 0.0), initialize=0.0, doc="Common target of the joint envelope (magnitude)")
+            model.vOEReduction = pyo.Var(model.rp, model.k, plan.nodes, BOUNDS, bounds=(0.0, None), initialize=0.0, doc="Artificial demand or generation where the target cannot be realised")
+            for rp, k in base.timesteps:
+                for node in plan.nodes:
+                    model.eDC_BalanceP_expr[rp, k, node] += (model.vOETarget[rp, k, "max"] - model.vOEReduction[rp, k, node, "max"]
+                                                             - model.vOETarget[rp, k, "min"] + model.vOEReduction[rp, k, node, "min"])
+            # The reduction may only cancel the target, never relieve the network beyond it
+            model.eOEReduction = pyo.Constraint(model.rp, model.k, plan.nodes, BOUNDS, rule=lambda m, rp, k, node, bound: m.vOEReduction[rp, k, node, bound] <= m.vOETarget[rp, k, bound])
 
         model.objective.deactivate()
-        model.oeObjective = pyo.Objective(expr=0.0, sense=pyo.maximize, doc="Total additional injection at the active node")
+        model.oeObjective = pyo.Objective(expr=0.0, sense=pyo.maximize, doc="Objective of the operating envelope")
         if hasattr(model, "dual"):
             model.del_component(model.dual)
         TransformationFactory("core.relax_integer_vars").apply_to(model)  # All integer variables are fixed, keep it an LP
@@ -545,6 +612,22 @@ class EnvelopeModel:
             self.backend = _GenericBackend(model, solver_name, solver_options)
         printer.information(f"Preparing envelope model took {time.time() - start_time:.1f} seconds")
 
+    def _solve(self, label: str, expression, sense, variables: list) -> tuple[str, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        """Solves for the given objective; returns status, values of variables, hub exchange and line flows (MW)."""
+        self.model.oeObjective.set_value(expression)
+        self.model.oeObjective.sense = sense
+        start_time = time.time()
+        status = _status_of(self.backend.solve(self.model.oeObjective))
+        if status != "optimal":
+            printer.warning(f"Envelope {label}: {status}")
+            return status, None, None, None
+        self.backend.load(variables + self.hub_vars + self.line_vars)
+        values = np.array([data.value for data in variables], dtype=float) / self.scale
+        hub_exchange = np.array([data.value for data in self.hub_vars], dtype=float) / self.scale
+        flows = np.array([data.value for data in self.line_vars], dtype=float).reshape(len(self.base.lines), len(self.base.timesteps)) / self.scale
+        printer.information(f"Envelope {label} solved in {time.time() - start_time:.1f} seconds")
+        return status, values, hub_exchange, flows
+
     def compute(self, node: str):
         """Yields (bound, BoundResult) for the upper and the lower envelope of the node."""
         model, timesteps = self.model, self.base.timesteps
@@ -553,21 +636,13 @@ class EnvelopeModel:
             data.setlb(None)
             data.setub(None)
         self.backend.update_vars(oe_vars)
-        model.oeObjective.set_value(pyo.quicksum(oe_vars))
         try:
             for bound in BOUNDS:
-                model.oeObjective.sense = pyo.maximize if bound == "max" else pyo.minimize
-                start_time = time.time()
-                status = _status_of(self.backend.solve(model.oeObjective))
+                status, values, hub_exchange, flows = self._solve(f"'{bound}' of node {node}", pyo.quicksum(oe_vars), pyo.maximize if bound == "max" else pyo.minimize, oe_vars)
                 if status != "optimal":
-                    printer.warning(f"Envelope '{bound}' of node {node}: {status}")
                     yield bound, BoundResult(status=status)
                     continue
-                self.backend.load(oe_vars + self.hub_vars + self.line_vars)
-                values = np.array([data.value for data in oe_vars], dtype=float) / self.scale
-                hub_exchange = np.array([data.value for data in self.hub_vars], dtype=float) / self.scale
-                flows = np.array([data.value for data in self.line_vars], dtype=float).reshape(len(self.base.lines), len(timesteps)) / self.scale
-                printer.information(f"Envelope '{bound}' of node {node}: {values.min():.2f} to {values.max():.2f} MW ({time.time() - start_time:.1f} seconds)")
+                printer.information(f"Envelope '{bound}' of node {node}: {values.min():.2f} to {values.max():.2f} MW")
                 yield bound, BoundResult(status=status, values=values, hub_exchange=hub_exchange, line_flows=flows, limits=self._limits(flows, hub_exchange))
         finally:
             for data in oe_vars:
@@ -575,12 +650,48 @@ class EnvelopeModel:
                 data.setub(0.0)
             self.backend.update_vars(oe_vars)
 
+    def compute_joint(self):
+        """Yields (bound, JointResult) for the joint upper and lower envelope of all nodes.
+
+        Upper envelope: maximise sum over nodes of (x - d_n) - c * sum d_n, i.e. the power actually injected minus the
+        penalty c for artificial demand d_n <= x. The gain belongs to the injected power, not to x: otherwise any
+        increase of x could be cancelled by artificial demand for less than it earns, and the LP would be unbounded.
+        The more nodes are limited by the network, the less a higher x earns; it stops rising once that is less than
+        the penalty for the reductions it requires. The lower envelope works the same way with withdrawal.
+        """
+        model, timesteps, nodes = self.model, self.base.timesteps, self.plan.nodes
+        weight = 1 + self.curtailment_cost
+        for bound in BOUNDS:
+            target = [model.vOETarget[rp, k, bound] for rp, k in timesteps]
+            reductions = [model.vOEReduction[rp, k, node, bound] for node in nodes for rp, k in timesteps]
+            for data in target:
+                data.setub(None)
+            self.backend.update_vars(target)
+            try:
+                # Realised target sum_n (x - r_n) minus penalty c * sum_n r_n
+                expression = len(nodes) * pyo.quicksum(target) - weight * pyo.quicksum(reductions)
+                status, values, hub_exchange, flows = self._solve(f"'{bound}' of {len(nodes)} nodes (joint)", expression, pyo.maximize, target + reductions)
+            finally:
+                for data in target:
+                    data.setub(0.0)
+                self.backend.update_vars(target)
+            if status != "optimal":
+                yield bound, JointResult(status=status)
+                continue
+            sign = 1 if bound == "max" else -1  # Injection positive, withdrawal negative
+            x = values[: len(timesteps)]
+            reduction = values[len(timesteps):].reshape(len(nodes), len(timesteps))
+            node_values = {node: sign * (x - reduction[index]) for index, node in enumerate(nodes)}
+            printer.information(f"Joint envelope '{bound}': target {(sign * x).min():.2f} to {(sign * x).max():.2f} MW, reduced at {int((reduction.max(axis=1) > 1e-6).sum())} of {len(nodes)} nodes")
+            yield bound, JointResult(status=status, target=sign * x, values=node_values, reduction={node: reduction[index] for index, node in enumerate(nodes)},
+                                     hub_exchange=hub_exchange, line_flows=flows, limits=self._limits(flows, hub_exchange))
+
     def _limits(self, flows: np.ndarray, hub_exchange: np.ndarray) -> list[str | None]:
         """Limiting element per timestep: 'hub' if the balancing hub is at a limit, otherwise the most loaded line at its limit."""
         with np.errstate(divide="ignore", invalid="ignore"):
-            loading = np.where(self.base.pmax[:, None] > 0, np.abs(flows) / self.base.pmax[:, None], 0.0)
-        most_loaded = loading.argmax(axis=0)
-        line_at_limit = loading[most_loaded, np.arange(loading.shape[1])] >= 1 - LIMIT_TOLERANCE
+            ratio = np.maximum(np.where(self.upper_limit > 0, flows / self.upper_limit, 0.0), np.where(self.lower_limit < 0, flows / self.lower_limit, 0.0))
+        most_loaded = ratio.argmax(axis=0)
+        line_at_limit = ratio[most_loaded, np.arange(ratio.shape[1])] >= 1 - LIMIT_TOLERANCE
         hub_at_limit = np.zeros(len(hub_exchange), dtype=bool)
         for limit in (self.plan.p_min, self.plan.p_max):
             if limit is not None:
@@ -642,13 +753,16 @@ class EnvelopeWriter:
         CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT);
         CREATE TABLE timestep (idx INTEGER PRIMARY KEY, rp TEXT, k TEXT);
         CREATE TABLE time_index (p TEXT PRIMARY KEY, rp TEXT, k TEXT);
-        CREATE TABLE line (i TEXT, j TEXT, c TEXT, pmax REAL, PRIMARY KEY (i, j, c));
+        CREATE TABLE line (i TEXT, j TEXT, c TEXT, pmax REAL, p_limit REAL, PRIMARY KEY (i, j, c));
         CREATE TABLE base_node (node TEXT, rp TEXT, k TEXT, p_base REAL, demand REAL, pns REAL, eps REAL, imp_exp REAL, generation REAL, storage REAL, PRIMARY KEY (node, rp, k));
         CREATE TABLE base_line_flow (i TEXT, j TEXT, c TEXT, flow BLOB, PRIMARY KEY (i, j, c));
         CREATE TABLE envelope (node TEXT, rp TEXT, k TEXT, p_base REAL, p_min REAL, p_max REAL, status_min TEXT, status_max TEXT, limit_min TEXT, limit_max TEXT, PRIMARY KEY (node, rp, k));
         CREATE TABLE balancing_exchange (node TEXT, bound TEXT, p_hub BLOB, PRIMARY KEY (node, bound));
         CREATE TABLE envelope_line_flow (node TEXT, bound TEXT, i TEXT, j TEXT, c TEXT, flow BLOB, PRIMARY KEY (node, bound, i, j, c));
+        CREATE TABLE joint_target (bound TEXT PRIMARY KEY, target BLOB);
+        CREATE TABLE joint_reduction (node TEXT, bound TEXT, reduction BLOB, PRIMARY KEY (node, bound));
     """
+    SHARED = "*"  # Node of hub exchange and line flows that belong to all nodes (joint envelope)
 
     def __init__(self, path: Path):
         if path.exists():
@@ -660,31 +774,34 @@ class EnvelopeWriter:
         self.connection.executemany("INSERT OR REPLACE INTO meta VALUES (?, ?)", [(key, None if value is None else str(value)) for key, value in values.items()])
         self.connection.commit()
 
-    def write_base(self, base: BaseCase, hindex) -> None:
+    def write_base(self, base: BaseCase, hindex, max_line_loading: float) -> None:
         c = self.connection
         c.executemany("INSERT INTO timestep VALUES (?, ?, ?)", [(index, rp, k) for index, (rp, k) in enumerate(base.timesteps)])
         c.executemany("INSERT INTO time_index VALUES (?, ?, ?)", [(str(p), str(rp), str(k)) for p, rp, k in hindex])
-        c.executemany("INSERT INTO line VALUES (?, ?, ?, ?)", [(i, j, cc, float(pmax)) for (i, j, cc), pmax in zip(base.lines, base.pmax)])
+        c.executemany("INSERT INTO line VALUES (?, ?, ?, ?, ?)", [(i, j, cc, float(pmax), float(pmax * max_line_loading)) for (i, j, cc), pmax in zip(base.lines, base.pmax)])
         c.executemany("INSERT INTO base_line_flow VALUES (?, ?, ?, ?)", [(i, j, cc, _blob(flows)) for (i, j, cc), flows in zip(base.lines, base.line_flows)])
         for node, values in base.nodes.items():
             c.executemany(f"INSERT INTO base_node VALUES (?, ?, ?, {', '.join('?' * len(NODE_SERIES))})",
                           [(node, rp, k, *(float(values[name][index]) for name in NODE_SERIES)) for index, (rp, k) in enumerate(base.timesteps)])
         c.commit()
 
-    def write_node(self, node: str, base: BaseCase, results: dict[str, BoundResult], line_flows: str) -> None:
-        c = self.connection
+    def _write_envelope(self, node: str, base: BaseCase, values: dict[str, np.ndarray | None], results: dict) -> None:
         upper, lower = results["max"], results["min"]
         p_base = base.nodes[node]["p_base"]
 
-        def value(result: BoundResult, index: int):
-            return None if result.values is None else float(result.values[index])
+        def value(bound: str, index: int):
+            return None if values[bound] is None else float(values[bound][index])
 
-        def limit(result: BoundResult, index: int):
+        def limit(result, index: int):
             return None if result.limits is None else result.limits[index]
 
-        c.executemany("INSERT INTO envelope VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                      [(node, rp, k, float(p_base[index]), value(lower, index), value(upper, index), lower.status, upper.status, limit(lower, index), limit(upper, index))
-                       for index, (rp, k) in enumerate(base.timesteps)])
+        self.connection.executemany("INSERT INTO envelope VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                                    [(node, rp, k, float(p_base[index]), value("min", index), value("max", index), lower.status, upper.status, limit(lower, index), limit(upper, index))
+                                     for index, (rp, k) in enumerate(base.timesteps)])
+
+    def _write_network(self, node: str, base: BaseCase, results: dict, line_flows: str) -> None:
+        """Hub exchange and line flows at the envelope; for line_flows 'limiting' only lines that limit in some timestep."""
+        c = self.connection
         for bound, result in results.items():
             if result.hub_exchange is not None:
                 c.execute("INSERT INTO balancing_exchange VALUES (?, ?, ?)", (node, bound, _blob(result.hub_exchange)))
@@ -695,6 +812,21 @@ class EnvelopeWriter:
             c.executemany("INSERT INTO envelope_line_flow VALUES (?, ?, ?, ?, ?, ?)",
                           [(node, bound, i, j, cc, _blob(flows)) for (i, j, cc), line_id, flows in zip(base.lines, line_ids, result.line_flows)
                            if line_flows == "all" or line_id in limiting])
+
+    def write_node(self, node: str, base: BaseCase, results: dict[str, BoundResult], line_flows: str) -> None:
+        self._write_envelope(node, base, {bound: result.values for bound, result in results.items()}, results)
+        self._write_network(node, base, results, line_flows)
+        self.connection.commit()
+
+    def write_joint(self, nodes: list[str], base: BaseCase, results: dict[str, JointResult], line_flows: str) -> None:
+        """Joint envelope: per node the power it actually gets, target, hub exchange and line flows once for all nodes."""
+        c = self.connection
+        for node in nodes:
+            self._write_envelope(node, base, {bound: None if result.values is None else result.values[node] for bound, result in results.items()}, results)
+            c.executemany("INSERT INTO joint_reduction VALUES (?, ?, ?)",
+                          [(node, bound, _blob(result.reduction[node])) for bound, result in results.items() if result.reduction is not None])
+        c.executemany("INSERT INTO joint_target VALUES (?, ?)", [(bound, _blob(result.target)) for bound, result in results.items() if result.target is not None])
+        self._write_network(self.SHARED, base, results, line_flows)
         c.commit()
 
     def close(self) -> None:
@@ -718,7 +850,8 @@ def compute_envelopes(settings: dict, output_dir: Path, status: StatusWriter, ru
     check_solver(solver_name)
     run_info.update(solver=solver_name, test_run=plan.test_run, nodes=plan.nodes)
     write_run_yml(output_dir / "run.yml", settings, run_info)
-    printer.information(f"Computing envelopes for {len(plan.nodes)} node(s), balancing hub '{plan.hub}' at node '{plan.hub_node}'")
+    printer.information(f"Computing {settings['envelope']['method']} envelopes for {len(plan.nodes)} node(s), balancing hub '{plan.hub}' at node '{plan.hub_node}', "
+                        f"lines loaded up to {settings['network']['max_line_loading']:.0%}")
 
     status.update(phase="base")
     model = solve_base_case(cs, solver_name, solver_options)
@@ -731,25 +864,39 @@ def compute_envelopes(settings: dict, output_dir: Path, status: StatusWriter, ru
 
     writer = EnvelopeWriter(output_dir / "envelopes.sqlite")
     try:
-        writer.write_meta(schema_version=SCHEMA_VERSION, run_id=run_info["run_id"], lego_commit=run_info["lego_commit"], balancing_hub=plan.hub, balancing_node=plan.hub_node)
-        writer.write_base(base, cs.dPower_Hindex.reset_index()[["p", "rp", "k"]].itertuples(index=False))
+        method, curtailment_cost = settings["envelope"]["method"], settings["envelope"]["curtailment_cost"]
+        max_line_loading = settings["network"]["max_line_loading"]
+        writer.write_meta(schema_version=SCHEMA_VERSION, run_id=run_info["run_id"], lego_commit=run_info["lego_commit"], balancing_hub=plan.hub, balancing_node=plan.hub_node,
+                          envelope_method=method, curtailment_cost=curtailment_cost if method == "joint" else None, max_line_loading=max_line_loading)
+        writer.write_base(base, cs.dPower_Hindex.reset_index()[["p", "rp", "k"]].itertuples(index=False), max_line_loading)
 
         status.update(phase="build")
-        envelope_model = EnvelopeModel(model, base, plan, scale, solver_name, solver_options)
+        envelope_model = EnvelopeModel(model, base, plan, scale, solver_name, solver_options, max_line_loading=max_line_loading, method=method, curtailment_cost=curtailment_cost)
 
-        status.update(phase="envelope", total=2 * len(plan.nodes))
-        done, failed_nodes = 0, []
-        for node in plan.nodes:
-            status.update(current_node=node)
+        line_flows = settings["output"]["line_flows"]
+        if method == "joint":
+            status.update(phase="envelope", total=2)
             results = {}
-            for bound, result in envelope_model.compute(node):
+            for bound, result in envelope_model.compute_joint():
                 results[bound] = result
-                done += 1
-                status.update(done=done)
+                status.update(done=len(results))
             if any(result.status != "optimal" for result in results.values()):
-                failed_nodes.append(node)
-                status.update(failed_nodes=failed_nodes)
-            writer.write_node(node, base, results, settings["output"]["line_flows"])
+                status.update(failed_nodes=plan.nodes)
+            writer.write_joint(plan.nodes, base, results, line_flows)
+        else:
+            status.update(phase="envelope", total=2 * len(plan.nodes))
+            done, failed_nodes = 0, []
+            for node in plan.nodes:
+                status.update(current_node=node)
+                results = {}
+                for bound, result in envelope_model.compute(node):
+                    results[bound] = result
+                    done += 1
+                    status.update(done=done)
+                if any(result.status != "optimal" for result in results.values()):
+                    failed_nodes.append(node)
+                    status.update(failed_nodes=failed_nodes)
+                writer.write_node(node, base, results, line_flows)
         status.update(phase="write", current_node=None)
     finally:
         writer.close()

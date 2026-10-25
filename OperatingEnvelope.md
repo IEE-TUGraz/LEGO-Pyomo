@@ -14,14 +14,40 @@ node** (as `vImpExp`).
 3. Turn the solved model into the envelope LP: every variable is fixed to its base-case value except the network
    state (`vLineP`, `vTheta` apart from the slack angle, `vLineOverload`). Lines can therefore be loaded up to their hard
    limit `pPmax`, even with soft line load limits. Candidate lines keep their base-case investment.
+   With `network.max_line_loading` α < 1, every line may only be loaded up to α · `pPmax` in both directions, as an
+   approximation of n-1 security (e.g. α = 0.7). A line that already carries more in the base case keeps its base-case
+   flow as limit in that direction, so the base case stays feasible (envelope 0 where such a line limits).
 4. Release the balancing hub: its `vImpExp` is only bounded by `balancing.p_min`/`p_max`. All other hubs keep their
    profiles, i.e. they act as fixed injections.
-5. Add `vOE` (additional injection) to the power balance of the node and maximise / minimise its sum over all
-   timesteps. With the dispatch fixed, the timesteps are independent, so two LPs per node yield the upper and lower
-   envelope of all timesteps. A persistent solver instance (Gurobi) is reused for all nodes.
+5. Compute the envelopes with one of two methods (`envelope.method`):
+   - `individual` (default): add `vOE` (additional injection) to the power balance of the node and maximise /
+     minimise its sum over all timesteps. With the dispatch fixed, the timesteps are independent, so two LPs per node
+     yield the upper and lower envelope of all timesteps. A persistent solver instance (Gurobi) is reused for all
+     nodes. Envelopes of different nodes are not simultaneously available: each assumes the base case at all other
+     nodes.
+   - `joint`: one common target `x` (MW per timestep) is added to the power balance of **all** selected nodes at
+     once. Where the network cannot take it, an artificial demand `r_n ≤ x` at the node cancels part of it (for the
+     lower envelope: an artificial generation that cancels part of the withdrawal). The upper envelope maximises
+     `Σ_n (x − r_n) − c · Σ_n r_n`: the realised injection of all nodes minus a penalty `c` (`envelope.curtailment_cost`,
+     relative to the gain per MW realised) for the artificial demand. Only two LPs in total. The result is one
+     operating point per timestep that holds for all nodes **simultaneously**; per node it is the realised part
+     `x − r_n`.
 
-Limitations: DC power flow only (no SOCP), single scenario, deterministic model type. Envelopes of different nodes
-are not simultaneously available: each assumes the base case at all other nodes.
+### Joint envelope: properties
+
+- The gain has to be on the realised injection `x − r_n` (or, equivalently, the penalty on `r_n` has to be higher
+  than the gain on `x`). With a gain on `x` and a penalty below it, raising `x` and cancelling it everywhere with
+  artificial demand would earn the difference without limit: the LP would be unbounded.
+- `r_n ≤ x`: the artificial demand may only cancel the target; otherwise it could relieve the network beyond the
+  target and shift capacity to other nodes.
+- `c` decides between fairness and total injection: raising `x` by 1 MW earns 1 per node that can take it and
+  costs `1 + c` per MW of artificial demand it requires. A high `c` stops `x` at the largest **uniform** injection
+  (no node reduced); a low `c` raises `x` as long as enough nodes can still take it and reduces the others. Nodes
+  that cannot take any power (e.g. without a line) keep `x` low unless `c` is small.
+- How the reduction is spread over the nodes is not unique if several distributions relieve the network equally.
+- The balancing hub absorbs `Σ_n (x − r_n)`; with hub limits, the hub can become the limiting element.
+
+Limitations: DC power flow only (no SOCP), single scenario, deterministic model type.
 
 ## Usage
 
@@ -49,6 +75,9 @@ Example: [`OperatingEnvelope.example.yml`](OperatingEnvelope.example.yml)
 | `balancing.hub` | hub | – (required) | The only hub that absorbs the additional power |
 | `balancing.p_min`, `balancing.p_max` | float \| null | `null` | Limits of the hub exchange in MW, `null` = unlimited |
 | `time.k_start`, `time.k_end` | timestep \| null | `null` | Test runs only: both set = time window (`CaseStudy.filter_timesteps`) |
+| `envelope.method` | `individual` \| `joint` | `individual` | See *Method* |
+| `envelope.curtailment_cost` | float > 0 | `0.5` | `joint` only: penalty per MW of artificial demand/generation, relative to the gain per MW realised |
+| `network.max_line_loading` | 0 < float ≤ 1 | `1.0` | Share of `pPmax` up to which lines may be loaded at the envelope (n-1 approximation) |
 | `solver.name` | string \| null | `pSolver` of the case study | e.g. `gurobi`, `highs` |
 | `solver.options` | mapping | `{}` | Passed to the solver for the base case and the envelope LPs |
 | `output.line_flows` | `all` \| `limiting` \| `none` | `limiting` | Which line flows at the envelope bounds are written |
@@ -61,7 +90,8 @@ Layers (later wins): the defaults above → `<case_study>/OperatingEnvelope.yml`
 
 ## Validation
 
-Settings errors (`SETTINGS_ERROR`): unknown keys, wrong types, `schema_version`, `p_min > p_max`, incomplete time window.
+Settings errors (`SETTINGS_ERROR`): unknown keys, wrong types, `schema_version`, `p_min > p_max`, incomplete time window,
+unknown `envelope.method`, `curtailment_cost ≤ 0`, `max_line_loading` outside (0, 1].
 
 Data errors (`DATA_ERROR`), all before the base case is built:
 
@@ -82,7 +112,7 @@ Data errors (`DATA_ERROR`), all before the base case is built:
 | `run.yml` | Resolved settings plus block `run` (`run_id`, `created`, `finished`, `state`, `lego_commit`, `solver`, `test_run`, `nodes`) |
 | `status.json` | Progress, see below; replaced atomically |
 | `envelopes.sqlite` | Results, see below; committed after every node |
-| `base.sqlite` | Only with `output.base_sqlite: true` |
+| `base.sqlite` | Only with `output.base_sqlite: true`: all sets, parameters, variables and the objective of the solved base case, written with `InOutModule.SQLiteWriter.model_to_sqlite` (one table per component) |
 
 ### `status.json`
 
@@ -95,8 +125,9 @@ Data errors (`DATA_ERROR`), all before the base case is built:
 |---|---|
 | `state` | `running` \| `finished` \| `failed` \| `cancelled` |
 | `phase` | `validate` → `load` → `base` → `build` → `envelope` → `write` |
-| `done`, `total` | Solved and planned envelope LPs (two per node) |
-| `failed_nodes` | Nodes with at least one LP that did not solve to optimality; the run continues |
+| `done`, `total` | Solved and planned envelope LPs (two per node; two in total for `joint`) |
+| `current_node` | Node being computed; `null` for `joint` |
+| `failed_nodes` | Nodes with at least one LP that did not solve to optimality; the run continues (`joint`: all nodes) |
 | `error` | `null` or `{code, message, details}` |
 
 ### `envelopes.sqlite`
@@ -105,15 +136,17 @@ Time series stored as `BLOB` are little-endian `float32` arrays ordered by `time
 
 | Table | Columns | Key |
 |---|---|---|
-| `meta` | `key`, `value` – `schema_version`, `run_id`, `lego_commit`, `balancing_hub`, `balancing_node` | `key` |
+| `meta` | `key`, `value` – `schema_version`, `run_id`, `lego_commit`, `balancing_hub`, `balancing_node`, `envelope_method`, `curtailment_cost` (`joint` only), `max_line_loading` | `key` |
 | `timestep` | `idx`, `rp`, `k` | `idx` |
 | `time_index` | `p`, `rp`, `k` (hours of `Power_Hindex`) | `p` |
-| `line` | `i`, `j`, `c`, `pmax` (capacity in operation) | `(i, j, c)` |
+| `line` | `i`, `j`, `c`, `pmax` (capacity in operation), `p_limit` (= `max_line_loading` · `pmax`) | `(i, j, c)` |
 | `base_node` | `node`, `rp`, `k`, `p_base`, `demand`, `pns`, `eps`, `imp_exp`, `generation`, `storage` | `(node, rp, k)` |
 | `base_line_flow` | `i`, `j`, `c`, `flow` (BLOB) | `(i, j, c)` |
 | `envelope` | `node`, `rp`, `k`, `p_base`, `p_min`, `p_max`, `status_min`, `status_max`, `limit_min`, `limit_max` | `(node, rp, k)` |
 | `balancing_exchange` | `node`, `bound` (`min` \| `max`), `p_hub` (BLOB) | `(node, bound)` |
 | `envelope_line_flow` | `node`, `bound`, `i`, `j`, `c`, `flow` (BLOB) | `(node, bound, i, j, c)` |
+| `joint_target` | `bound`, `target` (BLOB; `joint` only: common target, withdrawal negative) | `bound` |
+| `joint_reduction` | `node`, `bound`, `reduction` (BLOB; `joint` only: artificial demand/generation, ≥ 0) | `(node, bound)` |
 
 - `p_min` / `p_max`: additional power relative to the base case (`p_min ≤ 0 ≤ p_max`); absolute range of the net
   injection: `p_base + p_min` to `p_base + p_max`.
@@ -124,6 +157,10 @@ Time series stored as `BLOB` are little-endian `float32` arrays ordered by `time
 - `limit_*`: limiting element at the bound: `hub` if the balancing hub is at a limit, otherwise the most loaded line
   at its capacity as `i|j|c`, `NULL` if none.
 - `envelope_line_flow`: all lines (`line_flows: all`) or only lines that are limiting in at least one timestep.
+- `joint`: `envelope` holds the realised part per node (`p_max = target − reduction`, `p_min = target + reduction`);
+  `balancing_exchange` and `envelope_line_flow` exist once for all nodes with `node = '*'`. Status and limits are
+  those of the common LP.
+- A line counts as limiting when it is loaded to its limit `p_limit` (or its base-case flow, if higher).
 
 ## Exit codes
 

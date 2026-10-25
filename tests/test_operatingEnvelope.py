@@ -39,7 +39,7 @@ def write_settings(path: Path, case_study: Path, overrides: dict = None) -> Path
 def read_envelope(run: Path, node: str) -> dict[str, np.ndarray]:
     with sqlite3.connect(run / "envelopes.sqlite") as connection:
         rows = connection.execute("SELECT e.p_min, e.p_max, e.p_base FROM envelope e JOIN timestep t ON e.rp = t.rp AND e.k = t.k WHERE e.node = ? ORDER BY t.idx", (node,)).fetchall()
-        exchange = dict(connection.execute("SELECT bound, p_hub FROM balancing_exchange WHERE node = ?", (node,)).fetchall())
+        exchange = dict(connection.execute("SELECT bound, p_hub FROM balancing_exchange WHERE node IN (?, '*') ORDER BY node = '*'", (node,)).fetchall())
         limits = connection.execute("SELECT limit_min, limit_max FROM envelope e JOIN timestep t ON e.rp = t.rp AND e.k = t.k WHERE e.node = ? ORDER BY t.idx", (node,)).fetchall()
     values = np.array(rows, dtype=float)
     return {"p_min": values[:, 0], "p_max": values[:, 1], "p_base": values[:, 2], "limit_min": [row[0] for row in limits], "limit_max": [row[1] for row in limits],
@@ -51,6 +51,18 @@ def example_run(tmp_path_factory, case_study) -> Path:
     folder = tmp_path_factory.mktemp("operatingEnvelope")
     assert oe.main(["--config", str(write_settings(folder / "settings.yml", case_study)), "--output", str(folder / "run")]) == 0
     return folder / "run"
+
+
+def test_check_settings_checks_envelope_and_network():
+    settings = oe.merge_settings({"case_study": "x", "nodes": {"mode": "all"}, "balancing": {"hub": "H"},
+                                  "envelope": {"method": "both", "curtailment_cost": 0}, "network": {"max_line_loading": 1.2}})
+
+    with pytest.raises(oe.EnvelopeError) as error:
+        oe.check_settings(settings)
+
+    assert error.value.details["errors"] == ["envelope.method: must be one of individual, joint",
+                                             "envelope.curtailment_cost: must be a number greater than 0",
+                                             "network.max_line_loading: must be a number greater than 0 and at most 1"]
 
 
 def test_check_settings_reports_all_errors():
@@ -93,34 +105,50 @@ def test_run_writes_contract_files(example_run):
     assert not (example_run / "base.sqlite").exists()
 
 
-def _ptdf_envelope(run: Path, case_study: Path, node: str) -> tuple[np.ndarray, np.ndarray]:
-    """Independent reference: with the dispatch fixed, the DC power flow is linear in the additional injection."""
+def _network(run: Path, case_study: Path, nodes: list[str]) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """Independent reference: with the dispatch fixed, the DC power flow is linear in the additional injection.
+
+    Returns base flows (lines x timesteps), capacities and the change of line flows per MW at each node (lines x nodes),
+    with the hub node balancing the injection.
+    """
     cs = CaseStudy(str(case_study) + "/")
     with sqlite3.connect(run / "envelopes.sqlite") as connection:
-        lines = connection.execute("SELECT i, j, c, pmax FROM line").fetchall()
+        lines = connection.execute("SELECT i, j, c, pmax FROM line ORDER BY rowid").fetchall()
         flows = {(i, j, c): np.frombuffer(flow, "<f4").astype(float) for i, j, c, flow in connection.execute("SELECT i, j, c, flow FROM base_line_flow")}
-    buses = sorted({bus for i, j, _, _ in lines for bus in (i, j)} | {node, HUB_NODE})
+    buses = sorted({bus for i, j, _, _ in lines for bus in (i, j)} | set(nodes) | {HUB_NODE})
     position = {bus: index for index, bus in enumerate(buses)}
     incidence = np.zeros((len(lines), len(buses)))
     susceptance = np.zeros(len(lines))
     for index, (i, j, c, _) in enumerate(lines):
         incidence[index, position[i]], incidence[index, position[j]] = 1, -1
         susceptance[index] = 1 / (cs.dPower_Network.loc[(i, j, c), "pXline"] * cs.dPower_Network.loc[(i, j, c), "pRatio"])
-    injection = np.zeros(len(buses))
-    injection[position[node]], injection[position[HUB_NODE]] = 1, -1
     keep = [index for index in range(len(buses)) if index != position[HUB_NODE]]
     b_matrix = incidence.T @ np.diag(susceptance) @ incidence
-    theta = np.zeros(len(buses))
-    theta[keep] = np.linalg.lstsq(b_matrix[np.ix_(keep, keep)], injection[keep], rcond=None)[0]
-    sensitivity = susceptance * (incidence @ theta)  # Change of line flows per MW at the node
-
+    sensitivity = np.zeros((len(lines), len(nodes)))
+    for column, node in enumerate(nodes):
+        injection = np.zeros(len(buses))
+        injection[position[node]], injection[position[HUB_NODE]] = 1, -1
+        theta = np.zeros(len(buses))
+        theta[keep] = np.linalg.lstsq(b_matrix[np.ix_(keep, keep)], injection[keep], rcond=None)[0]
+        sensitivity[:, column] = susceptance * (incidence @ theta)
     base_flows = np.array([flows[(i, j, c)] for i, j, c, _ in lines])
-    pmax = np.array([pmax for _, _, _, pmax in lines])[:, None]
-    dF = sensitivity[:, None]
+    return base_flows, np.array([pmax for _, _, _, pmax in lines]), sensitivity
+
+
+def _envelope_of(base_flows: np.ndarray, pmax: np.ndarray, dF: np.ndarray, max_line_loading: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
+    """Largest withdrawal and injection along the flow change dF (per MW) that keeps all lines within their limits."""
+    upper_limit = np.maximum(max_line_loading * pmax[:, None], base_flows)
+    lower_limit = np.minimum(-max_line_loading * pmax[:, None], base_flows)
+    dF = dF[:, None]
     with np.errstate(divide="ignore", invalid="ignore"):
-        upper = np.where(dF > 1e-9, (pmax - base_flows) / dF, np.where(dF < -1e-9, (-pmax - base_flows) / dF, np.inf)).min(axis=0)
-        lower = np.where(dF > 1e-9, (-pmax - base_flows) / dF, np.where(dF < -1e-9, (pmax - base_flows) / dF, -np.inf)).max(axis=0)
+        upper = np.where(dF > 1e-9, (upper_limit - base_flows) / dF, np.where(dF < -1e-9, (lower_limit - base_flows) / dF, np.inf)).min(axis=0)
+        lower = np.where(dF > 1e-9, (lower_limit - base_flows) / dF, np.where(dF < -1e-9, (upper_limit - base_flows) / dF, -np.inf)).max(axis=0)
     return lower, upper
+
+
+def _ptdf_envelope(run: Path, case_study: Path, node: str, max_line_loading: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
+    base_flows, pmax, sensitivity = _network(run, case_study, [node])
+    return _envelope_of(base_flows, pmax, sensitivity[:, 0], max_line_loading)
 
 
 @pytest.mark.parametrize("node", ["Node_1", "Node_3", "Node_4", "Node_5", "Node_6", "Node_7"])
@@ -206,3 +234,88 @@ def test_base_node_balance_closes(example_run):
 
     assert generation.max() > 0 and storage.max() > 0  # data/example has generators and storage
     assert np.allclose(p_base, generation - storage - demand + pns - eps + imp_exp, atol=1e-6)
+
+
+def test_max_line_loading_matches_ptdf_with_reduced_limits(tmp_path, case_study):
+    config = write_settings(tmp_path / "settings.yml", case_study, {"nodes": {"mode": "list", "list": ["Node_3", "Node_5"]}, "network": {"max_line_loading": 0.7}})
+
+    assert oe.main(["--config", str(config), "--output", str(tmp_path / "run")]) == 0
+
+    with sqlite3.connect(tmp_path / "run" / "envelopes.sqlite") as connection:
+        pmax, p_limit = np.array(connection.execute("SELECT pmax, p_limit FROM line").fetchall()).T
+        meta = dict(connection.execute("SELECT key, value FROM meta").fetchall())
+    assert np.allclose(p_limit, 0.7 * pmax) and meta["max_line_loading"] == "0.7"
+    for node in ("Node_3", "Node_5"):
+        envelope = read_envelope(tmp_path / "run", node)
+        lower, upper = _ptdf_envelope(tmp_path / "run", case_study, node, 0.7)
+        assert np.allclose(envelope["p_max"], upper, atol=1e-2)
+        assert np.allclose(envelope["p_min"], lower, atol=1e-2)
+
+
+CONNECTED = ["Node_1", "Node_3", "Node_4", "Node_5", "Node_6", "Node_7"]  # Node_8 and Node_9 have no line
+
+
+def run_joint(folder: Path, case_study: Path, curtailment_cost: float) -> Path:
+    config = write_settings(folder / "settings.yml", case_study, {"nodes": {"mode": "list", "list": CONNECTED}, "envelope": {"method": "joint", "curtailment_cost": curtailment_cost}})
+    assert oe.main(["--config", str(config), "--output", str(folder / "run")]) == 0
+    return folder / "run"
+
+
+def read_joint(run: Path) -> dict:
+    with sqlite3.connect(run / "envelopes.sqlite") as connection:
+        target = {bound: np.frombuffer(blob, "<f4").astype(float) for bound, blob in connection.execute("SELECT bound, target FROM joint_target")}
+        reduction = {(node, bound): np.frombuffer(blob, "<f4").astype(float) for node, bound, blob in connection.execute("SELECT node, bound, reduction FROM joint_reduction")}
+        shared = {row[0] for row in connection.execute("SELECT DISTINCT node FROM balancing_exchange")} | {row[0] for row in connection.execute("SELECT DISTINCT node FROM envelope_line_flow")}
+        flows = {(bound, i, j, c): np.frombuffer(blob, "<f4").astype(float) for bound, i, j, c, blob in connection.execute("SELECT bound, i, j, c, flow FROM envelope_line_flow")}
+        meta = dict(connection.execute("SELECT key, value FROM meta").fetchall())
+    return {"target": target, "reduction": reduction, "shared": shared, "flows": flows, "meta": meta}
+
+
+def test_joint_envelope_with_high_curtailment_cost_is_uniform(tmp_path, case_study):
+    run = run_joint(tmp_path, case_study, 1e4)
+
+    joint = read_joint(run)
+    status = json.loads((run / "status.json").read_text())
+    base_flows, pmax, sensitivity = _network(run, case_study, CONNECTED)
+    lower, upper = _envelope_of(base_flows, pmax, sensitivity.sum(axis=1))  # All nodes inject the same power
+    assert status["done"] == status["total"] == 2 and joint["shared"] == {"*"}
+    assert joint["meta"]["envelope_method"] == "joint" and float(joint["meta"]["curtailment_cost"]) == 1e4
+    assert np.allclose(joint["target"]["max"], upper, atol=1e-2) and np.allclose(joint["target"]["min"], lower, atol=1e-2)
+    for node in CONNECTED:
+        envelope = read_envelope(run, node)
+        assert np.allclose(envelope["p_max"], upper, atol=1e-2) and np.allclose(envelope["p_min"], lower, atol=1e-2)
+        assert np.allclose(joint["reduction"][(node, "max")], 0, atol=1e-2) and np.allclose(joint["reduction"][(node, "min")], 0, atol=1e-2)
+
+
+def test_joint_envelope_reduces_single_nodes_and_keeps_network_feasible(tmp_path, case_study):
+    run = run_joint(tmp_path, case_study, 0.5)
+
+    joint = read_joint(run)
+    base_flows, pmax, sensitivity = _network(run, case_study, CONNECTED)
+    uniform_lower, uniform_upper = _envelope_of(base_flows, pmax, sensitivity.sum(axis=1))
+    with sqlite3.connect(run / "envelopes.sqlite") as connection:
+        line_ids = connection.execute("SELECT i, j, c FROM line ORDER BY rowid").fetchall()
+    for bound, sign in (("max", -1), ("min", 1)):
+        target = joint["target"][bound]
+        values = np.array([read_envelope(run, node)["p_" + bound] for node in CONNECTED])
+        reduction = np.array([joint["reduction"][(node, bound)] for node in CONNECTED])
+        assert np.allclose(values, target + sign * reduction, atol=1e-3)
+        assert np.all(reduction >= -1e-6) and np.all(reduction <= np.abs(target) + 1e-3)  # Artificial demand cancels at most the target
+        # At least as good as the uniform envelope, which is feasible without artificial demand
+        uniform = uniform_upper if bound == "max" else -uniform_lower
+        assert np.all(-sign * values.sum(axis=0) - 0.5 * reduction.sum(axis=0) >= len(CONNECTED) * uniform - 1e-2)
+        # Line flows follow the DC power flow of the node injections and stay within the capacities
+        flows = np.array([joint["flows"][(bound, i, j, c)] for i, j, c in line_ids])
+        assert np.allclose(flows, base_flows + sensitivity @ values, atol=1e-2)
+        assert np.all(np.abs(flows) <= pmax[:, None] + 1e-2)
+    assert np.any(joint["target"]["max"] > uniform_upper + 1e-2)  # Low curtailment cost: some nodes are reduced in favour of the others
+
+
+def test_base_sqlite_contains_model_results(tmp_path, case_study):
+    config = write_settings(tmp_path / "settings.yml", case_study, {"nodes": {"mode": "single", "list": ["Node_3"]}, "time": {"k_start": "k0002", "k_end": "k0003"}, "output": {"base_sqlite": True}})
+
+    assert oe.main(["--config", str(config), "--output", str(tmp_path / "run")]) == 0
+
+    with sqlite3.connect(tmp_path / "run" / "base.sqlite") as connection:
+        tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+    assert {"vLineP", "vGenP", "pDemandP"} <= tables

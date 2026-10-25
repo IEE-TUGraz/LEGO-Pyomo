@@ -16,6 +16,13 @@ time:                     # Test runs only; both null = whole case study
   k_start: null           # e.g. k0001
   k_end: null             # e.g. k0012
 
+envelope:
+  method: individual      # individual (each node alone) | joint (common target at all nodes, artificial demand where it does not fit)
+  curtailment_cost: 0.5   # joint only: penalty per MW of artificial demand, relative to the gain per MW injected (> 0)
+
+network:
+  max_line_loading: 1.0   # Lines loaded up to this share of pPmax (e.g. 0.7 to approximate n-1 security)
+
 solver:
   name: null              # null = pSolver of Global_Parameters.xlsx
   options: {}             # Passed to the solver, e.g. {TimeLimit: 3600}
