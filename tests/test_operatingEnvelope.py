@@ -5,6 +5,7 @@ from pathlib import Path
 
 import numpy as np
 import openpyxl
+import pyomo.environ as pyo
 import pytest
 import yaml
 
@@ -55,14 +56,15 @@ def example_run(tmp_path_factory, case_study) -> Path:
 
 def test_check_settings_checks_envelope_and_network():
     settings = oe.merge_settings({"case_study": "x", "nodes": {"mode": "all"}, "balancing": {"hub": "H"},
-                                  "envelope": {"method": "both", "curtailment_cost": 0}, "network": {"max_line_loading": 1.2}})
+                                  "envelope": {"method": "both", "curtailment_cost": 0}, "network": {"max_line_loading": 1.2}, "parallel": {"cores": 0}})
 
     with pytest.raises(oe.EnvelopeError) as error:
         oe.check_settings(settings)
 
     assert error.value.details["errors"] == ["envelope.method: must be one of individual, joint",
                                              "envelope.curtailment_cost: must be a number greater than 0",
-                                             "network.max_line_loading: must be a number greater than 0 and at most 1"]
+                                             "network.max_line_loading: must be a number greater than 0 and at most 1",
+                                             "parallel.cores: must be an integer of at least 1"]
 
 
 def test_check_settings_reports_all_errors():
@@ -319,3 +321,55 @@ def test_base_sqlite_contains_model_results(tmp_path, case_study):
     with sqlite3.connect(tmp_path / "run" / "base.sqlite") as connection:
         tables = {row[0] for row in connection.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     assert {"vLineP", "vGenP", "pDemandP"} <= tables
+
+
+def test_parallel_run_matches_serial_run(tmp_path, case_study, example_run):
+    config = write_settings(tmp_path / "settings.yml", case_study, {"parallel": {"cores": 3}})
+
+    assert oe.main(["--config", str(config), "--output", str(tmp_path / "run")]) == 0
+
+    status = json.loads((tmp_path / "run" / "status.json").read_text())
+    assert status["state"] == "finished" and status["workers"] == 3 and status["done"] == status["total"] == 2 * 8
+    assert not (tmp_path / "run" / "base_values.pkl").exists()
+    with sqlite3.connect(tmp_path / "run" / "envelopes.sqlite") as parallel, sqlite3.connect(example_run / "envelopes.sqlite") as serial:
+        nodes = [row[0] for row in serial.execute("SELECT DISTINCT node FROM envelope ORDER BY node")]
+        assert [row[0] for row in parallel.execute("SELECT DISTINCT node FROM envelope ORDER BY node")] == nodes
+        flows = "SELECT node, bound, i, j, c, flow FROM envelope_line_flow ORDER BY node, bound, i, j, c"
+        assert [row[:5] for row in parallel.execute(flows)] == [row[:5] for row in serial.execute(flows)]
+        serial_flows = {(node, bound, f"{i}|{j}|{c}"): np.frombuffer(flow, "<f4") for node, bound, i, j, c, flow in serial.execute(flows)}
+        pmax = {f"{i}|{j}|{c}": value for i, j, c, value in serial.execute("SELECT i, j, c, pmax FROM line")}
+    for node in nodes:
+        expected, actual = read_envelope(example_run, node), read_envelope(tmp_path / "run", node)
+        for key in ("p_min", "p_max", "hub_min", "hub_max"):
+            assert np.allclose(actual[key], expected[key], atol=1e-4), (node, key)
+        for bound in ("min", "max"):
+            for index, (limit, reference) in enumerate(zip(actual[f"limit_{bound}"], expected[f"limit_{bound}"])):
+                # With several lines at their limit, another LP path may name another one of them
+                assert limit == reference or abs(serial_flows[(node, bound, limit)][index]) >= pmax[limit] * (1 - 1e-3), (node, bound, index)
+
+
+def test_restore_variable_values_matches_indices_in_other_order():
+    def model(order):
+        block = pyo.ConcreteModel()
+        block.x = pyo.Var(order)
+        block.y = pyo.Var()
+        return block
+
+    source = model(["a", "b", "c"])
+    for key, value in zip("abc", (1.0, 2.0, None)):
+        source.x[key].value = value
+    source.y.value = 7.0
+    target = model(["c", "a", "b"])
+
+    oe.restore_variable_values(target, oe.variable_values(source))
+
+    assert [target.x[key].value for key in "abc"] == [1.0, 2.0, None] and target.y.value == 7.0
+    with pytest.raises(oe.EnvelopeError):
+        oe.restore_variable_values(model(["a", "b", "d"]), oe.variable_values(source))
+
+
+def test_solver_threads_only_limit_gurobi_without_own_setting():
+    assert oe.solver_threads("gurobi", {"TimeLimit": 60}, 4) == {"TimeLimit": 60, "Threads": 4}
+    assert oe.solver_threads("gurobi", {"threads": 2}, 4) == {"threads": 2}
+    assert oe.solver_threads("highs", {}, 4) == {}
+    assert oe.solver_threads("gurobi", {}, None) == {}

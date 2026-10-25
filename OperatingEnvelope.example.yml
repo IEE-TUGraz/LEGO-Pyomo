@@ -23,6 +23,9 @@ envelope:
 network:
   max_line_loading: 1.0   # Lines loaded up to this share of pPmax (e.g. 0.7 to approximate n-1 security)
 
+parallel:
+  cores: 1                # individual only: nodes computed simultaneously in own processes (each builds its own model)
+
 solver:
   name: null              # null = pSolver of Global_Parameters.xlsx
   options: {}             # Passed to the solver, e.g. {TimeLimit: 3600}

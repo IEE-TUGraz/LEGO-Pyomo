@@ -33,6 +33,19 @@ node** (as `vImpExp`).
      operating point per timestep that holds for all nodes **simultaneously**; per node it is the realised part
      `x − r_n`.
 
+### Parallel computation
+
+With `parallel.cores` = N > 1 and the `individual` method, N processes compute nodes at the same time: the main
+process and N − 1 worker processes (`multiprocessing`, spawn). The workers start right away and build their own LEGO
+model while the main process solves the base case; they then restore the base case from its variable values (written
+to `base_values.pkl` in the output folder and deleted afterwards, no second solve) and take nodes from a common queue.
+Gurobi is limited to one thread per process (base case: N threads) unless `solver.options` sets `Threads`; other
+solvers keep their defaults. Results are identical to the serial computation; where several lines are at their limit
+at the same time, `limit_*` may name another of them. Every process holds its own model, so memory grows with N, and
+building the model costs time in every worker: it pays off for many nodes and long horizons. Log lines of the workers
+appear in the output of the main process with the prefix `[worker n]`. The `joint` method has only two LPs and is not
+split; with N > 1 Gurobi uses N threads.
+
 ### Joint envelope: properties
 
 - The gain has to be on the realised injection `x − r_n` (or, equivalently, the penalty on `r_n` has to be higher
@@ -78,6 +91,7 @@ Example: [`OperatingEnvelope.example.yml`](OperatingEnvelope.example.yml)
 | `envelope.method` | `individual` \| `joint` | `individual` | See *Method* |
 | `envelope.curtailment_cost` | float > 0 | `0.5` | `joint` only: penalty per MW of artificial demand/generation, relative to the gain per MW realised |
 | `network.max_line_loading` | 0 < float ≤ 1 | `1.0` | Share of `pPmax` up to which lines may be loaded at the envelope (n-1 approximation) |
+| `parallel.cores` | int ≥ 1 | `1` | Processes computing nodes simultaneously (see *Parallel computation*) |
 | `solver.name` | string \| null | `pSolver` of the case study | e.g. `gurobi`, `highs` |
 | `solver.options` | mapping | `{}` | Passed to the solver for the base case and the envelope LPs |
 | `output.line_flows` | `all` \| `limiting` \| `none` | `limiting` | Which line flows at the envelope bounds are written |
@@ -91,7 +105,7 @@ Layers (later wins): the defaults above → `<case_study>/OperatingEnvelope.yml`
 ## Validation
 
 Settings errors (`SETTINGS_ERROR`): unknown keys, wrong types, `schema_version`, `p_min > p_max`, incomplete time window,
-unknown `envelope.method`, `curtailment_cost ≤ 0`, `max_line_loading` outside (0, 1].
+unknown `envelope.method`, `curtailment_cost ≤ 0`, `max_line_loading` outside (0, 1], `parallel.cores` not an integer ≥ 1.
 
 Data errors (`DATA_ERROR`), all before the base case is built:
 
@@ -126,7 +140,8 @@ Data errors (`DATA_ERROR`), all before the base case is built:
 | `state` | `running` \| `finished` \| `failed` \| `cancelled` |
 | `phase` | `validate` → `load` → `base` → `build` → `envelope` → `write` |
 | `done`, `total` | Solved and planned envelope LPs (two per node; two in total for `joint`) |
-| `current_node` | Node being computed; `null` for `joint` |
+| `current_node` | Node being computed; `null` for `joint` and for parallel computation |
+| `workers` | Number of processes computing nodes (`parallel.cores`, at most one per node) |
 | `failed_nodes` | Nodes with at least one LP that did not solve to optimality; the run continues (`joint`: all nodes) |
 | `error` | `null` or `{code, message, details}` |
 

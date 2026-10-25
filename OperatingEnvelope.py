@@ -18,7 +18,10 @@ import dataclasses
 import datetime
 import json
 import logging
+import multiprocessing
 import os
+import pickle
+import queue
 import re
 import sqlite3
 import subprocess
@@ -51,6 +54,7 @@ DEFAULT_SETTINGS = {
     "time": {"k_start": None, "k_end": None},
     "envelope": {"method": "individual", "curtailment_cost": 0.5},
     "network": {"max_line_loading": 1.0},
+    "parallel": {"cores": 1},
     "solver": {"name": None, "options": {}},
     "output": {"line_flows": "limiting", "base_sqlite": False},
 }
@@ -177,6 +181,12 @@ def check_settings(settings: dict) -> dict:
         if check_keys("network", network, DEFAULT_SETTINGS["network"]):
             if not is_number(network.get("max_line_loading")) or not 0 < network["max_line_loading"] <= 1:
                 errors.append("network.max_line_loading: must be a number greater than 0 and at most 1")
+
+        parallel = settings.get("parallel")
+        if check_keys("parallel", parallel, DEFAULT_SETTINGS["parallel"]):
+            cores = parallel.get("cores")
+            if not isinstance(cores, int) or isinstance(cores, bool) or cores < 1:
+                errors.append("parallel.cores: must be an integer of at least 1")
 
         solver = settings.get("solver")
         if check_keys("solver", solver, DEFAULT_SETTINGS["solver"]):
@@ -701,6 +711,146 @@ class EnvelopeModel:
 
 
 ########################################################################################################################
+# Parallel computation
+########################################################################################################################
+
+def solver_threads(solver_name: str, options: dict, threads: int | None) -> dict:
+    """Limits Gurobi to the given number of threads unless the options set it; other solvers keep their defaults."""
+    if threads is None or solver_name.lower() not in ("gurobi", "gurobi_persistent") or any(key.lower() == "threads" for key in options):
+        return options
+    return {**options, "Threads": threads}
+
+
+def variable_values(model: pyo.ConcreteModel) -> dict[str, tuple[list, np.ndarray]]:
+    """Indices and values of all variables, to restore the solved base case in another process without solving it."""
+    return {variable.name: (list(variable.keys()), np.array([np.nan if data.value is None else data.value for data in variable.values()], dtype=float))
+            for variable in model.component_objects(pyo.Var, active=True)}
+
+
+def restore_variable_values(model: pyo.ConcreteModel, values: dict[str, tuple[list, np.ndarray]]) -> None:
+    for variable in model.component_objects(pyo.Var, active=True):
+        keys, stored = values[variable.name]
+        own_keys = list(variable.keys())
+        if own_keys != keys:  # Other construction order (e.g. sets built from Python sets): match by index
+            position = {key: index for index, key in enumerate(keys)}
+            if len(own_keys) != len(keys) or any(key not in position for key in own_keys):
+                raise EnvelopeError("INTERNAL", f"Model of the worker process differs from the base case in '{variable.name}'")
+            stored = stored[[position[key] for key in own_keys]]
+        for data, value in zip(variable.values(), stored):
+            data.set_value(None if np.isnan(value) else float(value), skip_validation=True)
+
+
+class _QueueWriter:
+    """stdout/stderr of a worker process: complete lines go to the main process, which writes them to its log."""
+
+    def __init__(self, results, name: str):
+        self.results, self.name, self.buffer = results, name, ""
+
+    def write(self, text: str) -> int:
+        self.buffer += text
+        *lines, self.buffer = self.buffer.split("\n")
+        for line in lines:
+            if line.strip():
+                self.results.put(("log", self.name, line))
+        return len(text)
+
+    def flush(self) -> None:
+        pass
+
+    def isatty(self) -> bool:
+        return False
+
+
+def _worker_main(name: str, settings: dict, solver_name: str, solver_options: dict, prepared_path: str, ready, tasks, results) -> None:
+    """Worker process: builds the LEGO model while the main process solves the base case, then computes the envelopes
+    of the nodes it takes from ``tasks``. Results and log lines go to ``results`` as plain Python objects."""
+    from rich.console import Console
+
+    sys.stdout = sys.stderr = _QueueWriter(results, name)
+    printer.console = Console(file=sys.stdout, width=80, color_system=None)  # Plain lines without terminal codes
+    try:
+        cs = load_case_study(settings)
+        model, timing = LEGO(cs).build_model()
+        printer.information(f"Building model took {timing:.1f} seconds, waiting for the base case")
+        ready.wait()
+        with open(prepared_path, "rb") as file:
+            prepared = pickle.load(file)
+        restore_variable_values(model, prepared["values"])
+        envelope_model = EnvelopeModel(model, prepared["base"], prepared["plan"], cs.power_scaling_factor, solver_name, solver_options,
+                                       max_line_loading=settings["network"]["max_line_loading"])
+        while (node := tasks.get()) is not None:
+            results.put(("node", node, {bound: dataclasses.asdict(result) for bound, result in envelope_model.compute(node)}))
+    except BaseException as e:
+        message = e.message if isinstance(e, EnvelopeError) else f"{type(e).__name__}: {e}"
+        results.put(("error", name, message))
+
+
+class WorkerPool:
+    """Additional processes for the individual envelopes; the main process computes nodes as well.
+
+    The workers start before the base case is solved and build their own LEGO model meanwhile. Afterwards they restore
+    the base case from the values of the main process (no second solve) and take nodes from a common queue.
+    """
+
+    def __init__(self, count: int, settings: dict, solver_name: str, solver_options: dict, prepared_path: Path):
+        context = multiprocessing.get_context("spawn")  # Same behaviour on all platforms; fork is unsafe with solver libraries
+        self.prepared_path = prepared_path
+        self.ready, self.tasks, self.results = context.Event(), context.Queue(), context.Queue()
+        self.processes = [context.Process(target=_worker_main, name=f"worker {index + 2}", daemon=True,
+                                          args=(f"worker {index + 2}", settings, solver_name, solver_options, str(prepared_path), self.ready, self.tasks, self.results))
+                          for index in range(count)]
+        for process in self.processes:
+            process.start()
+
+    def start(self, model: pyo.ConcreteModel, base: BaseCase, plan: EnvelopePlan) -> None:
+        """Hands the solved base case to the workers and queues all nodes."""
+        start_time = time.time()
+        with open(self.prepared_path, "wb") as file:
+            pickle.dump({"values": variable_values(model), "base": dataclasses.replace(base, nodes={}), "plan": plan}, file, protocol=pickle.HIGHEST_PROTOCOL)
+        for node in plan.nodes:
+            self.tasks.put(node)
+        self.ready.set()
+        printer.information(f"Handing the base case to {len(self.processes)} worker process(es) took {time.time() - start_time:.1f} seconds")
+
+    def next_node(self) -> str | None:
+        """Next node for the main process, None if the workers take the remaining ones."""
+        try:
+            return self.tasks.get_nowait()
+        except queue.Empty:
+            return None
+
+    def result(self, timeout: float) -> tuple[str, dict[str, BoundResult]] | None:
+        """Next node finished by a worker, None if none finished within ``timeout``; raises if a worker failed."""
+        deadline, waited_for_message = time.time() + timeout, False
+        while True:
+            try:
+                kind, name, payload = self.results.get(timeout=max(0.0, deadline - time.time()))
+            except queue.Empty:
+                stopped = [process for process in self.processes if process.exitcode is not None]
+                if not stopped:
+                    return None
+                if not waited_for_message:  # Its error message may still be on the way
+                    deadline, waited_for_message = time.time() + 2, True
+                    continue
+                raise EnvelopeError("INTERNAL", f"Worker process '{stopped[0].name}' stopped unexpectedly (exit code {stopped[0].exitcode})")
+            match kind:
+                case "log":
+                    print(f"[{name}] {payload}", flush=True)
+                case "error":
+                    raise EnvelopeError("INTERNAL", f"{name}: {payload}")
+                case "node":
+                    return name, {bound: BoundResult(**result) for bound, result in payload.items()}
+
+    def close(self) -> None:
+        for process in self.processes:
+            if process.is_alive():
+                process.terminate()
+        for process in self.processes:
+            process.join(timeout=10)
+        self.prepared_path.unlink(missing_ok=True)
+
+
+########################################################################################################################
 # Output
 ########################################################################################################################
 
@@ -721,7 +871,7 @@ class StatusWriter:
     def __init__(self, path: Path, run_id: str):
         self.path = path
         self.status = {"schema_version": SCHEMA_VERSION, "run_id": run_id, "state": "running", "phase": "validate", "done": 0, "total": 0,
-                       "current_node": None, "failed_nodes": [], "started": _now(), "updated": None, "error": None}
+                       "current_node": None, "failed_nodes": [], "workers": 1, "started": _now(), "updated": None, "error": None}
         self.update()
 
     def update(self, **fields) -> None:
@@ -846,31 +996,45 @@ def compute_envelopes(settings: dict, output_dir: Path, status: StatusWriter, ru
     cs = load_case_study(settings)
     plan = validate_against_case_study(settings, cs)
     solver_name = settings["solver"]["name"] or cs.dGlobal_Parameters["pSolver"]
-    solver_options = settings["solver"]["options"]
     check_solver(solver_name)
+    method, curtailment_cost = settings["envelope"]["method"], settings["envelope"]["curtailment_cost"]
+    max_line_loading = settings["network"]["max_line_loading"]
+    cores = settings["parallel"]["cores"]
+    if cores > (os.cpu_count() or 1):
+        printer.warning(f"parallel.cores = {cores} exceeds the {os.cpu_count()} logical cores of this computer")
+    # Individual envelopes: one process per core, each with its own model; the joint envelope has only two LPs
+    processes = min(cores, len(plan.nodes)) if method == "individual" else 1
+    solver_options = solver_threads(solver_name, settings["solver"]["options"], cores if cores > 1 else None)
     run_info.update(solver=solver_name, test_run=plan.test_run, nodes=plan.nodes)
     write_run_yml(output_dir / "run.yml", settings, run_info)
-    printer.information(f"Computing {settings['envelope']['method']} envelopes for {len(plan.nodes)} node(s), balancing hub '{plan.hub}' at node '{plan.hub_node}', "
-                        f"lines loaded up to {settings['network']['max_line_loading']:.0%}")
+    printer.information(f"Computing {method} envelopes for {len(plan.nodes)} node(s) in {processes} process(es), balancing hub '{plan.hub}' at node '{plan.hub_node}', "
+                        f"lines loaded up to {max_line_loading:.0%}")
 
-    status.update(phase="base")
-    model = solve_base_case(cs, solver_name, solver_options)
-    scale = cs.power_scaling_factor
-    base = collect_base_case(model, scale)
-    if settings["output"]["base_sqlite"]:
-        start_time = time.time()
-        SQLiteWriter.model_to_sqlite(model, str(output_dir / "base.sqlite"))
-        printer.information(f"Writing base.sqlite took {time.time() - start_time:.1f} seconds")
-
-    writer = EnvelopeWriter(output_dir / "envelopes.sqlite")
+    pool = None
+    writer = None
     try:
-        method, curtailment_cost = settings["envelope"]["method"], settings["envelope"]["curtailment_cost"]
-        max_line_loading = settings["network"]["max_line_loading"]
+        if processes > 1:
+            pool = WorkerPool(processes - 1, settings, solver_name, solver_threads(solver_name, settings["solver"]["options"], 1), output_dir / "base_values.pkl")
+            status.update(workers=processes)
+
+        status.update(phase="base")
+        model = solve_base_case(cs, solver_name, solver_options)
+        scale = cs.power_scaling_factor
+        base = collect_base_case(model, scale)
+        if settings["output"]["base_sqlite"]:
+            start_time = time.time()
+            SQLiteWriter.model_to_sqlite(model, str(output_dir / "base.sqlite"))
+            printer.information(f"Writing base.sqlite took {time.time() - start_time:.1f} seconds")
+
+        writer = EnvelopeWriter(output_dir / "envelopes.sqlite")
         writer.write_meta(schema_version=SCHEMA_VERSION, run_id=run_info["run_id"], lego_commit=run_info["lego_commit"], balancing_hub=plan.hub, balancing_node=plan.hub_node,
                           envelope_method=method, curtailment_cost=curtailment_cost if method == "joint" else None, max_line_loading=max_line_loading)
         writer.write_base(base, cs.dPower_Hindex.reset_index()[["p", "rp", "k"]].itertuples(index=False), max_line_loading)
 
         status.update(phase="build")
+        if pool is not None:
+            pool.start(model, base, plan)
+            solver_options = solver_threads(solver_name, settings["solver"]["options"], 1)
         envelope_model = EnvelopeModel(model, base, plan, scale, solver_name, solver_options, max_line_loading=max_line_loading, method=method, curtailment_cost=curtailment_cost)
 
         line_flows = settings["output"]["line_flows"]
@@ -885,21 +1049,37 @@ def compute_envelopes(settings: dict, output_dir: Path, status: StatusWriter, ru
             writer.write_joint(plan.nodes, base, results, line_flows)
         else:
             status.update(phase="envelope", total=2 * len(plan.nodes))
-            done, failed_nodes = 0, []
-            for node in plan.nodes:
-                status.update(current_node=node)
-                results = {}
-                for bound, result in envelope_model.compute(node):
-                    results[bound] = result
-                    done += 1
-                    status.update(done=done)
+            done, failed_nodes, remaining = 0, [], len(plan.nodes)
+
+            def store(node: str, results: dict[str, BoundResult]) -> None:
+                nonlocal done, remaining
+                done, remaining = done + len(results), remaining - 1
                 if any(result.status != "optimal" for result in results.values()):
                     failed_nodes.append(node)
-                    status.update(failed_nodes=failed_nodes)
+                status.update(done=done, failed_nodes=failed_nodes)
                 writer.write_node(node, base, results, line_flows)
+
+            while remaining:
+                if pool is None:
+                    node = plan.nodes[len(plan.nodes) - remaining]
+                else:
+                    while remaining and (finished := pool.result(timeout=0.0)) is not None:  # Results of the workers first
+                        store(*finished)
+                    if not remaining:
+                        break
+                    node = pool.next_node()
+                    if node is None:  # All remaining nodes are being computed by workers
+                        if (finished := pool.result(timeout=1.0)) is not None:
+                            store(*finished)
+                        continue
+                status.update(current_node=node if pool is None else None)
+                store(node, dict(envelope_model.compute(node)))
         status.update(phase="write", current_node=None)
     finally:
-        writer.close()
+        if pool is not None:
+            pool.close()
+        if writer is not None:
+            writer.close()
 
 
 def main(argv: list[str] = None) -> int:
