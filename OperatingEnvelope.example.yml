@@ -26,6 +26,17 @@ network:
 parallel:
   cores: 1                # individual only: nodes computed simultaneously in own processes (each builds its own model)
 
+bookings: []              # Booked power, in use while the envelopes are computed (upper: p_max, lower: p_min), e.g.
+#  - name: Power plant
+#    node: Node_6
+#    p_max: 20.0           # MW injection, used for the upper envelopes
+#  - name: Storage
+#    node: Node_4
+#    p_min: -10.0          # MW withdrawal (negative), used for the lower envelopes
+#    p_max: 10.0
+#    k_start: k0100        # Optional time window (null = from the start / to the end)
+#    k_end: null
+
 solver:
   name: null              # null = pSolver of Global_Parameters.xlsx
   options: {}             # Passed to the solver, e.g. {TimeLimit: 3600}

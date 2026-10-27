@@ -137,14 +137,19 @@ def _network(run: Path, case_study: Path, nodes: list[str]) -> tuple[np.ndarray,
     return base_flows, np.array([pmax for _, _, _, pmax in lines]), sensitivity
 
 
-def _envelope_of(base_flows: np.ndarray, pmax: np.ndarray, dF: np.ndarray, max_line_loading: float = 1.0) -> tuple[np.ndarray, np.ndarray]:
-    """Largest withdrawal and injection along the flow change dF (per MW) that keeps all lines within their limits."""
+def _envelope_of(base_flows: np.ndarray, pmax: np.ndarray, dF: np.ndarray, max_line_loading: float = 1.0, start: np.ndarray = None) -> tuple[np.ndarray, np.ndarray]:
+    """Largest withdrawal and injection along the flow change dF (per MW) that keeps all lines within their limits.
+
+    The limits follow from the base flows; the envelope starts at ``start`` (default: the base flows), e.g. the flows
+    with bookings in use.
+    """
     upper_limit = np.maximum(max_line_loading * pmax[:, None], base_flows)
     lower_limit = np.minimum(-max_line_loading * pmax[:, None], base_flows)
+    start = base_flows if start is None else start
     dF = dF[:, None]
     with np.errstate(divide="ignore", invalid="ignore"):
-        upper = np.where(dF > 1e-9, (upper_limit - base_flows) / dF, np.where(dF < -1e-9, (lower_limit - base_flows) / dF, np.inf)).min(axis=0)
-        lower = np.where(dF > 1e-9, (lower_limit - base_flows) / dF, np.where(dF < -1e-9, (upper_limit - base_flows) / dF, -np.inf)).max(axis=0)
+        upper = np.where(dF > 1e-9, (upper_limit - start) / dF, np.where(dF < -1e-9, (lower_limit - start) / dF, np.inf)).min(axis=0)
+        lower = np.where(dF > 1e-9, (lower_limit - start) / dF, np.where(dF < -1e-9, (upper_limit - start) / dF, -np.inf)).max(axis=0)
     return lower, upper
 
 
@@ -200,6 +205,9 @@ def test_time_window_marks_test_run(tmp_path, case_study):
     ({"nodes": {"mode": "list", "list": ["Node_99"]}}, "Unknown node"),
     ({"balancing": {"p_min": 0.0}}, "lies outside its limits"),
     ({"time": {"k_start": "k0002", "k_end": "k9999"}}, "Unknown timestep"),
+    ({"bookings": [{"node": "Node_99", "p_max": 1.0}]}, "Unknown node(s) in bookings"),
+    ({"bookings": [{"node": HUB_NODE, "p_max": 1.0}]}, "cannot have a booking"),
+    ({"bookings": [{"node": "Node_3", "p_max": 1.0, "k_start": "k9999"}]}, "unknown timestep"),
 ])
 def test_invalid_data_fails_before_solving(tmp_path, case_study, overrides, message):
     config = write_settings(tmp_path / "settings.yml", case_study, overrides)
@@ -346,6 +354,96 @@ def test_parallel_run_matches_serial_run(tmp_path, case_study, example_run):
             for index, (limit, reference) in enumerate(zip(actual[f"limit_{bound}"], expected[f"limit_{bound}"])):
                 # With several lines at their limit, another LP path may name another one of them
                 assert limit == reference or abs(serial_flows[(node, bound, limit)][index]) >= pmax[limit] * (1 - 1e-3), (node, bound, index)
+
+
+def test_check_settings_checks_bookings():
+    settings = oe.merge_settings({"case_study": "x", "nodes": {"mode": "all"}, "balancing": {"hub": "H"},
+                                  "bookings": [{"node": "Node_3", "p_max": -1, "p_min": 2}, {"node": "Node_4"}, {"p_max": 5, "k_start": "k0005", "k_end": "k0002", "size": 1}]})
+
+    with pytest.raises(oe.EnvelopeError) as error:
+        oe.check_settings(settings)
+
+    assert error.value.details["errors"] == ["bookings[0].p_max: must be a number of at least 0 (booked injection in MW)",
+                                             "bookings[0].p_min: must be a number of at most 0 (booked withdrawal in MW, negative)",
+                                             "bookings[1]: p_min or p_max must not be 0",
+                                             "bookings[2].size: unknown setting",
+                                             "bookings[2].node: required",
+                                             "bookings[2]: k_start must not be after k_end"]
+
+
+BOOKED_PLANT, BOOKED_STORAGE = "Node_6", "Node_4"
+
+
+@pytest.fixture(scope="module")
+def booking_run(tmp_path_factory, case_study, example_run) -> tuple[Path, list[dict]]:
+    """Power plant at Node_6 (injection only) and storage at Node_4 (both directions, booked from k0003 on), each at
+    30 % of what its node could take alone, so that the network takes both together; computed in two processes."""
+    plant, storage = read_envelope(example_run, BOOKED_PLANT), read_envelope(example_run, BOOKED_STORAGE)
+    bookings = [{"name": "Kraftwerk", "node": BOOKED_PLANT, "p_max": round(0.3 * float(plant["p_max"].min()), 3)},
+                {"node": BOOKED_STORAGE, "p_min": round(0.3 * float(storage["p_min"].max()), 3), "p_max": round(0.3 * float(storage["p_max"].min()), 3), "k_start": "k0003"}]
+    assert bookings[0]["p_max"] > 0 and bookings[1]["p_min"] < 0 < bookings[1]["p_max"]
+    folder = tmp_path_factory.mktemp("bookings")
+    config = write_settings(folder / "settings.yml", case_study, {"nodes": {"mode": "list", "list": ["Node_3", BOOKED_PLANT]}, "bookings": bookings, "parallel": {"cores": 2}})
+    assert oe.main(["--config", str(config), "--output", str(folder / "run")]) == 0
+    return folder / "run", bookings
+
+
+def test_bookings_are_in_use_for_their_bound(booking_run, case_study, example_run):
+    run, bookings = booking_run
+    nodes = ["Node_3", BOOKED_PLANT]
+    base_flows, pmax, sensitivity = _network(run, case_study, nodes + [BOOKED_STORAGE])
+    with sqlite3.connect(run / "envelopes.sqlite") as connection:
+        ks = [k for k, in connection.execute("SELECT k FROM timestep ORDER BY idx")]
+        stored = {(node, bound): np.frombuffer(p, "<f4") for node, bound, p in connection.execute("SELECT node, bound, p FROM booking_node")}
+        names = [row[0] for row in connection.execute("SELECT name FROM booking ORDER BY rowid")]
+        meta = dict(connection.execute("SELECT key, value FROM meta").fetchall())
+        lines = connection.execute("SELECT i, j, c FROM line ORDER BY rowid").fetchall()
+        flows = {(node, bound, i, j, c): np.frombuffer(flow, "<f4").astype(float) for node, bound, i, j, c, flow in connection.execute("SELECT node, bound, i, j, c, flow FROM envelope_line_flow")}
+    storage_active = np.array([k >= "k0003" for k in ks])
+    # Flow change by the bookings: upper envelopes with the injection of plant and storage, lower ones with the storage charging only
+    booked = {"max": sensitivity[:, [1]] * bookings[0]["p_max"] + sensitivity[:, [2]] * bookings[1]["p_max"] * storage_active,
+              "min": sensitivity[:, [2]] * bookings[1]["p_min"] * storage_active}
+    assert meta["bookings"] == "2" and names == ["Kraftwerk", BOOKED_STORAGE]
+    assert np.allclose(stored[(BOOKED_PLANT, "max")], bookings[0]["p_max"]) and np.allclose(stored[(BOOKED_PLANT, "min")], 0)
+    assert np.allclose(stored[(BOOKED_STORAGE, "min")], bookings[1]["p_min"] * storage_active)
+    assert storage_active.any() and not storage_active.all()
+    changed = 0
+    for column, node in enumerate(nodes):
+        envelope = read_envelope(run, node)
+        changed += sum(not np.allclose(envelope[key], read_envelope(example_run, node)[key], atol=1e-2) for key in ("p_min", "p_max"))
+        for bound, index in (("max", 1), ("min", 0)):
+            reference = _envelope_of(base_flows, pmax, sensitivity[:, column], start=base_flows + booked[bound])[index]
+            assert np.allclose(envelope[f"p_{bound}"], reference, atol=1e-2), (node, bound)
+            # Line flows at the envelope: base case, bookings and the additional power of the node
+            at_envelope = np.array([flows[(node, bound, i, j, c)] for i, j, c in lines])
+            assert np.allclose(at_envelope, base_flows + booked[bound] + sensitivity[:, [column]] * envelope[f"p_{bound}"], atol=1e-2), (node, bound)
+    assert changed == 4  # The bookings narrow both envelopes of both nodes
+
+
+def test_joint_envelope_uses_bookings(tmp_path, case_study, booking_run):
+    plant = booking_run[1][:1]
+    config = write_settings(tmp_path / "settings.yml", case_study, {"nodes": {"mode": "list", "list": CONNECTED}, "envelope": {"method": "joint", "curtailment_cost": 1e4},
+                                                                    "bookings": plant})
+
+    assert oe.main(["--config", str(config), "--output", str(tmp_path / "run")]) == 0
+
+    joint = read_joint(tmp_path / "run")
+    base_flows, pmax, sensitivity = _network(tmp_path / "run", case_study, CONNECTED)
+    shifted = base_flows + sensitivity[:, [CONNECTED.index(BOOKED_PLANT)]] * plant[0]["p_max"]
+    assert np.allclose(joint["target"]["max"], _envelope_of(base_flows, pmax, sensitivity.sum(axis=1), start=shifted)[1], atol=1e-2)
+    assert np.allclose(joint["target"]["min"], _envelope_of(base_flows, pmax, sensitivity.sum(axis=1))[0], atol=1e-2)  # Plant not in use
+
+
+def test_booking_the_network_cannot_take_fails_with_its_timesteps(tmp_path, case_study):
+    config = write_settings(tmp_path / "settings.yml", case_study, {"nodes": {"mode": "single", "list": ["Node_3"]}, "time": {"k_start": "k0002", "k_end": "k0004"},
+                                                                    "bookings": [{"node": BOOKED_PLANT, "p_max": 1e4, "k_start": "k0003"}]})
+
+    assert oe.main(["--config", str(config), "--output", str(tmp_path / "run")]) == 3
+
+    error = json.loads((tmp_path / "run" / "status.json").read_text())["error"]
+    assert error["code"] == "INFEASIBLE" and "cannot take the booked injection" in error["message"]
+    assert error["details"]["bound"] == "max" and error["details"]["limits"]
+    assert error["details"]["timesteps"] and all(timestep.rsplit("/", 1)[1] in ("k0003", "k0004") for timestep in error["details"]["timesteps"])
 
 
 def test_restore_variable_values_matches_indices_in_other_order():

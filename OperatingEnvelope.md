@@ -33,6 +33,26 @@ node** (as `vImpExp`).
      operating point per timestep that holds for all nodes **simultaneously**; per node it is the realised part
      `x − r_n`.
 
+### Bookings
+
+A booking (`bookings`) is power that is firmly booked at a node, e.g. a power plant (injection `p_max`) or a storage
+(injection `p_max` and withdrawal `p_min`), optionally only from `k_start` to `k_end`. Like the envelopes, the
+balancing hub balances it; the dispatch of the base case stays as it is. Each booking is in use at the end of its range
+that belongs to the bound being computed:
+
+- upper envelopes (injection): every booking injects `p_max`,
+- lower envelopes (withdrawal): every booking withdraws `p_min` (a booking without `p_min` is not there).
+
+A booked injection therefore narrows the upper envelopes of other nodes but never widens their lower envelopes, and a
+storage with both directions narrows both. The envelopes (`p_min`, `p_max`) are additional to the bookings, also at the
+booked node itself. This simple rule is exact where the booking and the envelope share the path to the hub (radial
+parts of the network). In meshes, a booking can relieve a line that limits another node in the other direction; the
+rule does not account for that (the envelope is then slightly optimistic while the booking is not in use).
+
+Before the envelopes, one LP per bound checks that the network can take the bookings: every timestep may use a share
+between 0 and 1 of its bookings, and the share is maximised. If it is below 1 anywhere, the run stops with
+`INFEASIBLE` and the timesteps and limiting elements (otherwise every envelope LP would be infeasible as a whole).
+
 ### Parallel computation
 
 With `parallel.cores` = N > 1 and the `individual` method, N processes compute nodes at the same time: the main
@@ -92,6 +112,12 @@ Example: [`OperatingEnvelope.example.yml`](OperatingEnvelope.example.yml)
 | `envelope.curtailment_cost` | float > 0 | `0.5` | `joint` only: penalty per MW of artificial demand/generation, relative to the gain per MW realised |
 | `network.max_line_loading` | 0 < float ≤ 1 | `1.0` | Share of `pPmax` up to which lines may be loaded at the envelope (n-1 approximation) |
 | `parallel.cores` | int ≥ 1 | `1` | Processes computing nodes simultaneously (see *Parallel computation*) |
+| `bookings` | list | `[]` | Booked power at nodes (see *Bookings*), entries as below |
+| `bookings[].node` | node | – (required) | Node of the booking; not the node of the balancing hub |
+| `bookings[].name` | string \| null | `null` (= node) | Name in the output |
+| `bookings[].p_max` | float ≥ 0 | `0` | Booked injection in MW, in use for the upper envelopes |
+| `bookings[].p_min` | float ≤ 0 | `0` | Booked withdrawal in MW (negative), in use for the lower envelopes; `p_min` or `p_max` must not be 0 |
+| `bookings[].k_start`, `bookings[].k_end` | timestep \| null | `null` | Booked from / up to and including this timestep; `null` = from the start / up to the end |
 | `solver.name` | string \| null | `pSolver` of the case study | e.g. `gurobi`, `highs` |
 | `solver.options` | mapping | `{}` | Passed to the solver for the base case and the envelope LPs |
 | `output.line_flows` | `all` \| `limiting` \| `none` | `limiting` | Which line flows at the envelope bounds are written |
@@ -105,7 +131,8 @@ Layers (later wins): the defaults above → `<case_study>/OperatingEnvelope.yml`
 ## Validation
 
 Settings errors (`SETTINGS_ERROR`): unknown keys, wrong types, `schema_version`, `p_min > p_max`, incomplete time window,
-unknown `envelope.method`, `curtailment_cost ≤ 0`, `max_line_loading` outside (0, 1], `parallel.cores` not an integer ≥ 1.
+unknown `envelope.method`, `curtailment_cost ≤ 0`, `max_line_loading` outside (0, 1], `parallel.cores` not an integer ≥ 1,
+bookings without node, with `p_max < 0`, `p_min > 0`, both 0, or `k_start` after `k_end`.
 
 Data errors (`DATA_ERROR`), all before the base case is built:
 
@@ -116,6 +143,10 @@ Data errors (`DATA_ERROR`), all before the base case is built:
 - unknown nodes, or the node of the balancing hub is selected
 - the profile of the balancing hub (`ImpExpMinimum` … `ImpExpMaximum`) leaves `[p_min, p_max]`
 - unknown timesteps or `k_start` after `k_end`
+- bookings at unknown nodes or at the node of the balancing hub, or with unknown timesteps (checked against the whole
+  case study, so a booking may lie outside the window of a test run)
+
+Bookings that the network cannot take are reported as `INFEASIBLE` after the base case (section *Bookings*).
 
 ## Output
 
@@ -151,7 +182,7 @@ Time series stored as `BLOB` are little-endian `float32` arrays ordered by `time
 
 | Table | Columns | Key |
 |---|---|---|
-| `meta` | `key`, `value` – `schema_version`, `run_id`, `lego_commit`, `balancing_hub`, `balancing_node`, `envelope_method`, `curtailment_cost` (`joint` only), `max_line_loading` | `key` |
+| `meta` | `key`, `value` – `schema_version`, `run_id`, `lego_commit`, `balancing_hub`, `balancing_node`, `envelope_method`, `curtailment_cost` (`joint` only), `max_line_loading`, `bookings` (number) | `key` |
 | `timestep` | `idx`, `rp`, `k` | `idx` |
 | `time_index` | `p`, `rp`, `k` (hours of `Power_Hindex`) | `p` |
 | `line` | `i`, `j`, `c`, `pmax` (capacity in operation), `p_limit` (= `max_line_loading` · `pmax`) | `(i, j, c)` |
@@ -162,9 +193,12 @@ Time series stored as `BLOB` are little-endian `float32` arrays ordered by `time
 | `envelope_line_flow` | `node`, `bound`, `i`, `j`, `c`, `flow` (BLOB) | `(node, bound, i, j, c)` |
 | `joint_target` | `bound`, `target` (BLOB; `joint` only: common target, withdrawal negative) | `bound` |
 | `joint_reduction` | `node`, `bound`, `reduction` (BLOB; `joint` only: artificial demand/generation, ≥ 0) | `(node, bound)` |
+| `booking` | `name`, `node`, `p_min`, `p_max`, `k_start`, `k_end` (the bookings as set; empty without bookings) | – |
+| `booking_node` | `node`, `bound`, `p` (BLOB; booked power in use for this bound, summed over the bookings of the node, 0 outside their time window) | `(node, bound)` |
 
-- `p_min` / `p_max`: additional power relative to the base case (`p_min ≤ 0 ≤ p_max`); absolute range of the net
-  injection: `p_base + p_min` to `p_base + p_max`.
+- `p_min` / `p_max`: additional power relative to the base case and the bookings (`p_min ≤ 0 ≤ p_max`); absolute range
+  of the net injection: `p_base + p_min` to `p_base + p_max`, at a booked node plus `booking_node.p` of the bound.
+  Hub exchange and line flows at the envelope include the bookings.
 - `p_base`: net injection of the node in the base case (outgoing minus incoming line flows). In `base_node` it
   balances as `p_base = generation - storage - demand + pns - eps + imp_exp` (`generation`: all generators incl.
   storage discharge, `storage`: storage charging, `imp_exp`: all hubs at the node).
@@ -184,11 +218,12 @@ Time series stored as `BLOB` are little-endian `float32` arrays ordered by `time
 | `0` | Finished (also with `failed_nodes`) | – |
 | `1` | Internal error | `INTERNAL` |
 | `2` | Settings or data error | `SETTINGS_ERROR`, `DATA_ERROR` |
-| `3` | Base case not solved to optimality | `INFEASIBLE`, `UNBOUNDED`, `TIME_LIMIT` |
+| `3` | Base case not solved to optimality, or the network cannot take the bookings | `INFEASIBLE`, `UNBOUNDED`, `TIME_LIMIT` |
 | `4` | Solver not available or license error | `SOLVER_NOT_AVAILABLE`, `LICENSE_ERROR` |
 | `5` | Cancelled (Ctrl+C) | `CANCELLED` |
 
-For `INFEASIBLE`, `error.details.constraints` lists the first violated constraints. A caller that terminates the
+For `INFEASIBLE` of the base case, `error.details.constraints` lists the first violated constraints; for bookings,
+`error.details` holds `bound`, the first `timesteps` (`rp/k`) and the limiting elements (`limits`). A caller that terminates the
 process sets `state = cancelled` itself.
 
 Any incompatible change of settings, `status.json` or `envelopes.sqlite` increments `schema_version`.

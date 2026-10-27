@@ -4,7 +4,8 @@ Operating envelopes for LEGO case studies.
 For every selected node, the upper and lower operating envelope are computed: the largest additional injection
 (positive) and withdrawal (negative) at the node that the network can accommodate in each timestep. The dispatch of
 the solved base case stays fixed and a single balancing hub absorbs the additional power; all other hubs keep their
-profiles. Only the DC power flow is supported (no SOCP).
+profiles. Bookings (firm power booked at a node) are in use while the envelopes are computed: their injection for the
+upper envelopes, their withdrawal for the lower ones. Only the DC power flow is supported (no SOCP).
 
 Settings (YAML), output files, status file and exit codes follow the contract of the Operating-Envelope-Dashboard
 (schema version SCHEMA_VERSION), see OperatingEnvelope.md.
@@ -55,9 +56,11 @@ DEFAULT_SETTINGS = {
     "envelope": {"method": "individual", "curtailment_cost": 0.5},
     "network": {"max_line_loading": 1.0},
     "parallel": {"cores": 1},
+    "bookings": [],
     "solver": {"name": None, "options": {}},
     "output": {"line_flows": "limiting", "base_sqlite": False},
 }
+BOOKING_KEYS = ("name", "node", "p_min", "p_max", "k_start", "k_end")  # Entries of 'bookings'; p_min, p_max default to 0, the rest to null
 NODE_MODES = ("single", "list", "all", "zoi")
 ENVELOPE_METHODS = ("individual", "joint")
 LINE_FLOW_OPTIONS = ("all", "limiting", "none")
@@ -188,6 +191,31 @@ def check_settings(settings: dict) -> dict:
             if not isinstance(cores, int) or isinstance(cores, bool) or cores < 1:
                 errors.append("parallel.cores: must be an integer of at least 1")
 
+        bookings = settings.get("bookings")
+        if not isinstance(bookings, list):
+            errors.append("bookings: must be a list")
+        else:
+            for index, booking in enumerate(bookings):
+                name = f"bookings[{index}]"
+                if not check_keys(name, booking, BOOKING_KEYS):
+                    continue
+                if not isinstance(booking.get("node"), str) or not booking["node"]:
+                    errors.append(f"{name}.node: required")
+                if booking.get("name") is not None and not isinstance(booking["name"], str):
+                    errors.append(f"{name}.name: must be a text or null")
+                p_min, p_max = booking.get("p_min", 0), booking.get("p_max", 0)
+                if not is_number(p_max) or p_max < 0:
+                    errors.append(f"{name}.p_max: must be a number of at least 0 (booked injection in MW)")
+                if not is_number(p_min) or p_min > 0:
+                    errors.append(f"{name}.p_min: must be a number of at most 0 (booked withdrawal in MW, negative)")
+                if is_number(p_min) and is_number(p_max) and p_min == 0 and p_max == 0:
+                    errors.append(f"{name}: p_min or p_max must not be 0")
+                k_start, k_end = booking.get("k_start"), booking.get("k_end")
+                if any(k is not None and not isinstance(k, str) for k in (k_start, k_end)):
+                    errors.append(f"{name}: k_start and k_end must be timestep names such as k0001 or null")
+                elif k_start is not None and k_end is not None and k_start > k_end:
+                    errors.append(f"{name}: k_start must not be after k_end")
+
         solver = settings.get("solver")
         if check_keys("solver", solver, DEFAULT_SETTINGS["solver"]):
             if solver.get("name") is not None and not isinstance(solver["name"], str):
@@ -247,6 +275,32 @@ def load_settings(config_path: str | Path) -> dict:
 ########################################################################################################################
 
 @dataclasses.dataclass
+class Booking:
+    """Booked power at a node: the upper envelopes are computed with the booked injection in use, the lower envelopes
+    with the booked withdrawal (e.g. a power plant books p_max, a storage p_min and p_max)."""
+    name: str
+    node: str
+    p_min: float  # MW, withdrawal (<= 0)
+    p_max: float  # MW, injection (>= 0)
+    k_start: str | None = None  # Booked from this timestep on (None: from the start)
+    k_end: str | None = None  # Up to and including this timestep (None: up to the end)
+
+    def active(self, k: str) -> bool:
+        return (self.k_start is None or k >= self.k_start) and (self.k_end is None or k <= self.k_end)
+
+
+def booked_power(bookings: list[Booking], timesteps: list[tuple[str, str]]) -> dict[str, dict[str, np.ndarray]]:
+    """Booked power per node and bound (MW per timestep): injection for 'max', withdrawal (negative) for 'min'."""
+    booked = {}
+    for booking in bookings:
+        values = booked.setdefault(booking.node, {bound: np.zeros(len(timesteps)) for bound in BOUNDS})
+        active = np.array([booking.active(k) for _, k in timesteps], dtype=bool)
+        values["max"][active] += booking.p_max
+        values["min"][active] += booking.p_min
+    return booked
+
+
+@dataclasses.dataclass
 class EnvelopePlan:
     """Settings resolved against the case study."""
     nodes: list[str]
@@ -255,6 +309,7 @@ class EnvelopePlan:
     p_min: float | None  # MW
     p_max: float | None  # MW
     test_run: bool
+    bookings: list[Booking] = dataclasses.field(default_factory=list)
 
 
 def load_case_study(settings: dict) -> CaseStudy:
@@ -266,9 +321,14 @@ def load_case_study(settings: dict) -> CaseStudy:
     except Exception as e:
         raise EnvelopeError("DATA_ERROR", f"Could not load case study '{folder}': {e}")
 
+    ks = sorted(cs.dPower_Demand.index.get_level_values("k").unique())
+    for booking in settings["bookings"]:  # Checked before a test run limits the timesteps: a booking may lie outside its window
+        unknown = [k for k in (booking.get("k_start"), booking.get("k_end")) if k is not None and k not in ks]
+        if unknown:
+            raise EnvelopeError("DATA_ERROR", f"Booking at node '{booking['node']}': unknown timestep(s) {', '.join(unknown)} (available: {ks[0]} to {ks[-1]})")
+
     k_start, k_end = settings["time"]["k_start"], settings["time"]["k_end"]
     if k_start is not None:
-        ks = sorted(cs.dPower_Demand.index.get_level_values("k").unique())
         unknown = [k for k in (k_start, k_end) if k not in ks]
         if unknown:
             raise EnvelopeError("DATA_ERROR", f"Unknown timestep(s) {', '.join(unknown)} (available: {ks[0]} to {ks[-1]})")
@@ -336,7 +396,15 @@ def validate_against_case_study(settings: dict, cs: CaseStudy) -> EnvelopePlan:
             raise EnvelopeError("DATA_ERROR", f"Profile of balancing hub '{hub}' ({violations.iloc[0]:.3f} MW at {rp}/{k}) lies outside its limits [{p_min}, {p_max}] MW",
                                 {"violations": int(len(violations))})
 
-    return EnvelopePlan(nodes=nodes, hub=hub, hub_node=hub_node, p_min=p_min, p_max=p_max, test_run=settings["time"]["k_start"] is not None)
+    bookings = [Booking(name=booking.get("name") or booking["node"], node=booking["node"], p_min=float(booking.get("p_min", 0)), p_max=float(booking.get("p_max", 0)),
+                        k_start=booking.get("k_start"), k_end=booking.get("k_end")) for booking in settings["bookings"]]
+    unknown = sorted({booking.node for booking in bookings} - set(buses))
+    if unknown:
+        raise EnvelopeError("DATA_ERROR", f"Unknown node(s) in bookings: {', '.join(unknown)}")
+    if any(booking.node == hub_node for booking in bookings):
+        raise EnvelopeError("DATA_ERROR", f"Node '{hub_node}' connects the balancing hub '{hub}' and cannot have a booking (the hub would balance it on the spot)")
+
+    return EnvelopePlan(nodes=nodes, hub=hub, hub_node=hub_node, p_min=p_min, p_max=p_max, test_run=settings["time"]["k_start"] is not None, bookings=bookings)
 
 
 def check_solver(solver_name: str) -> None:
@@ -552,7 +620,8 @@ class EnvelopeModel:
 
     Individual envelopes (compute): one node at a time, all other nodes stay at the base case. Joint envelope
     (compute_joint): all nodes share one injection target; where the network cannot take it, an artificial demand
-    (or generation for the lower envelope) reduces the injection at single nodes at a penalty.
+    (or generation for the lower envelope) reduces the injection at single nodes at a penalty. Both are additional to
+    the bookings, which are at the end of their range that belongs to the bound.
     """
 
     def __init__(self, model: pyo.ConcreteModel, base: BaseCase, plan: EnvelopePlan, scale: float, solver_name: str, solver_options: dict,
@@ -589,6 +658,23 @@ class EnvelopeModel:
 
         # Bounds instead of fixing for variables that are switched between solves: persistent solvers substitute fixed
         # variables by their value in constraints, so unfixing them later would have no effect
+
+        # Bookings: fixed injection at their nodes, balanced by the hub like the envelopes. The upper envelopes use the
+        # booked injection, the lower envelopes the booked withdrawal; vOEBooking switches them on per bound (share 1)
+        self.booked = booked_power(plan.bookings, base.timesteps)
+        self.booking_vars = {bound: [] for bound in BOUNDS}
+        self.booking_positions = {bound: [] for bound in BOUNDS}  # Timestep of each variable in booking_vars
+        if self.booked:
+            model.vOEBooking = pyo.Var(model.rp, model.k, BOUNDS, bounds=(0.0, 0.0), initialize=0.0, doc="Share of the booked power in use")
+            for position, (rp, k) in enumerate(base.timesteps):
+                for bound in BOUNDS:
+                    terms = [(node, values[bound][position]) for node, values in self.booked.items() if values[bound][position] != 0]
+                    if terms:  # Only timesteps with a booking are switched
+                        self.booking_vars[bound].append(model.vOEBooking[rp, k, bound])
+                        self.booking_positions[bound].append(position)
+                    for node, power in terms:
+                        model.eDC_BalanceP_expr[rp, k, node] += power * scale * model.vOEBooking[rp, k, bound]
+
         if method == "individual":
             # Additional injection per node, bounded to zero until the node is computed
             model.vOE = pyo.Var(model.rp, model.k, plan.nodes, bounds=(0.0, 0.0), initialize=0.0, doc="Additional injection at node for the operating envelope")
@@ -622,8 +708,8 @@ class EnvelopeModel:
             self.backend = _GenericBackend(model, solver_name, solver_options)
         printer.information(f"Preparing envelope model took {time.time() - start_time:.1f} seconds")
 
-    def _solve(self, label: str, expression, sense, variables: list) -> tuple[str, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
-        """Solves for the given objective; returns status, values of variables, hub exchange and line flows (MW)."""
+    def _solve(self, label: str, expression, sense, variables: list, power: bool = True) -> tuple[str, np.ndarray | None, np.ndarray | None, np.ndarray | None]:
+        """Solves for the given objective; returns status, values of variables (MW if power), hub exchange and line flows (MW)."""
         self.model.oeObjective.set_value(expression)
         self.model.oeObjective.sense = sense
         start_time = time.time()
@@ -632,11 +718,56 @@ class EnvelopeModel:
             printer.warning(f"Envelope {label}: {status}")
             return status, None, None, None
         self.backend.load(variables + self.hub_vars + self.line_vars)
-        values = np.array([data.value for data in variables], dtype=float) / self.scale
+        values = np.array([data.value for data in variables], dtype=float) / (self.scale if power else 1.0)
         hub_exchange = np.array([data.value for data in self.hub_vars], dtype=float) / self.scale
         flows = np.array([data.value for data in self.line_vars], dtype=float).reshape(len(self.base.lines), len(self.base.timesteps)) / self.scale
         printer.information(f"Envelope {label} solved in {time.time() - start_time:.1f} seconds")
         return status, values, hub_exchange, flows
+
+    def _use_bookings(self, bound: str | None) -> None:
+        """Puts the bookings at the end of their range that belongs to the bound (None: no bookings, the base case)."""
+        if not self.booked:
+            return
+        for other in BOUNDS:
+            share = 1.0 if other == bound else 0.0
+            for data in self.booking_vars[other]:
+                data.setlb(share)
+                data.setub(share)
+        self.backend.update_vars(self.booking_vars["max"] + self.booking_vars["min"])
+
+    def check_bookings(self) -> None:
+        """Raises INFEASIBLE if the network cannot take the booked injection or withdrawal in some timesteps.
+
+        Without this check every envelope LP would be infeasible as a whole. Each timestep may use a share between 0
+        and 1 of its bookings; the timesteps where less than all of it fits are reported with the limiting element.
+        """
+        for bound in BOUNDS:
+            variables, positions = self.booking_vars[bound], self.booking_positions[bound]
+            if not variables:
+                continue
+            for data in variables:
+                data.setub(1.0)
+            self.backend.update_vars(variables)
+            try:
+                status, shares, hub_exchange, flows = self._solve(f"check of the bookings at '{bound}'", pyo.quicksum(variables), pyo.maximize, variables, power=False)
+            finally:
+                for data in variables:
+                    data.setub(0.0)
+                self.backend.update_vars(variables)
+            if status != "optimal":
+                raise EnvelopeError("INTERNAL", f"Check of the bookings ({bound}) terminated with status '{status}'")
+            short = np.flatnonzero(shares < 1 - 1e-6)
+            if len(short):
+                limits = self._limits(flows, hub_exchange)
+                timesteps = [self.base.timesteps[positions[index]] for index in short]
+                rp, k = timesteps[0]
+                first = positions[short[0]]
+                limit = "the balancing hub" if limits[first] == "hub" else f"line {limits[first]}" if limits[first] else "an unknown element"
+                kind = "injection" if bound == "max" else "withdrawal"
+                raise EnvelopeError("INFEASIBLE", f"The network cannot take the booked {kind} in {len(short)} timestep(s) (first: {rp}/{k}, only {max(shares[short[0]], 0.0):.0%} of it fits, limited by {limit})",
+                                    {"bound": bound, "timesteps": [f"{rp}/{k}" for rp, k in timesteps[:20]],
+                                     "limits": sorted({limits[positions[index]] for index in short if limits[positions[index]]})[:20]})
+            printer.information(f"Network takes the booked {'injection' if bound == 'max' else 'withdrawal'} in all {len(variables)} timesteps with bookings")
 
     def compute(self, node: str):
         """Yields (bound, BoundResult) for the upper and the lower envelope of the node."""
@@ -648,6 +779,7 @@ class EnvelopeModel:
         self.backend.update_vars(oe_vars)
         try:
             for bound in BOUNDS:
+                self._use_bookings(bound)
                 status, values, hub_exchange, flows = self._solve(f"'{bound}' of node {node}", pyo.quicksum(oe_vars), pyo.maximize if bound == "max" else pyo.minimize, oe_vars)
                 if status != "optimal":
                     yield bound, BoundResult(status=status)
@@ -659,6 +791,7 @@ class EnvelopeModel:
                 data.setlb(0.0)
                 data.setub(0.0)
             self.backend.update_vars(oe_vars)
+            self._use_bookings(None)
 
     def compute_joint(self):
         """Yields (bound, JointResult) for the joint upper and lower envelope of all nodes.
@@ -677,6 +810,7 @@ class EnvelopeModel:
             for data in target:
                 data.setub(None)
             self.backend.update_vars(target)
+            self._use_bookings(bound)
             try:
                 # Realised target sum_n (x - r_n) minus penalty c * sum_n r_n
                 expression = len(nodes) * pyo.quicksum(target) - weight * pyo.quicksum(reductions)
@@ -685,6 +819,7 @@ class EnvelopeModel:
                 for data in target:
                     data.setub(0.0)
                 self.backend.update_vars(target)
+                self._use_bookings(None)
             if status != "optimal":
                 yield bound, JointResult(status=status)
                 continue
@@ -911,6 +1046,8 @@ class EnvelopeWriter:
         CREATE TABLE envelope_line_flow (node TEXT, bound TEXT, i TEXT, j TEXT, c TEXT, flow BLOB, PRIMARY KEY (node, bound, i, j, c));
         CREATE TABLE joint_target (bound TEXT PRIMARY KEY, target BLOB);
         CREATE TABLE joint_reduction (node TEXT, bound TEXT, reduction BLOB, PRIMARY KEY (node, bound));
+        CREATE TABLE booking (name TEXT, node TEXT, p_min REAL, p_max REAL, k_start TEXT, k_end TEXT);
+        CREATE TABLE booking_node (node TEXT, bound TEXT, p BLOB, PRIMARY KEY (node, bound));
     """
     SHARED = "*"  # Node of hub exchange and line flows that belong to all nodes (joint envelope)
 
@@ -933,6 +1070,13 @@ class EnvelopeWriter:
         for node, values in base.nodes.items():
             c.executemany(f"INSERT INTO base_node VALUES (?, ?, ?, {', '.join('?' * len(NODE_SERIES))})",
                           [(node, rp, k, *(float(values[name][index]) for name in NODE_SERIES)) for index, (rp, k) in enumerate(base.timesteps)])
+        c.commit()
+
+    def write_bookings(self, bookings: list[Booking], booked: dict[str, dict[str, np.ndarray]]) -> None:
+        """Bookings as set and the booked power per node and bound (MW per timestep, summed over its bookings)."""
+        c = self.connection
+        c.executemany("INSERT INTO booking VALUES (?, ?, ?, ?, ?, ?)", [(b.name, b.node, b.p_min, b.p_max, b.k_start, b.k_end) for b in bookings])
+        c.executemany("INSERT INTO booking_node VALUES (?, ?, ?)", [(node, bound, _blob(values[bound])) for node, values in booked.items() for bound in BOUNDS])
         c.commit()
 
     def _write_envelope(self, node: str, base: BaseCase, values: dict[str, np.ndarray | None], results: dict) -> None:
@@ -1009,6 +1153,9 @@ def compute_envelopes(settings: dict, output_dir: Path, status: StatusWriter, ru
     write_run_yml(output_dir / "run.yml", settings, run_info)
     printer.information(f"Computing {method} envelopes for {len(plan.nodes)} node(s) in {processes} process(es), balancing hub '{plan.hub}' at node '{plan.hub_node}', "
                         f"lines loaded up to {max_line_loading:.0%}")
+    for booking in plan.bookings:
+        window = "" if booking.k_start is None and booking.k_end is None else f" from {booking.k_start or 'start'} to {booking.k_end or 'end'}"
+        printer.information(f"Booking '{booking.name}' at node {booking.node}: injection {booking.p_max:g} MW, withdrawal {abs(booking.p_min):g} MW{window}")
 
     pool = None
     writer = None
@@ -1028,14 +1175,16 @@ def compute_envelopes(settings: dict, output_dir: Path, status: StatusWriter, ru
 
         writer = EnvelopeWriter(output_dir / "envelopes.sqlite")
         writer.write_meta(schema_version=SCHEMA_VERSION, run_id=run_info["run_id"], lego_commit=run_info["lego_commit"], balancing_hub=plan.hub, balancing_node=plan.hub_node,
-                          envelope_method=method, curtailment_cost=curtailment_cost if method == "joint" else None, max_line_loading=max_line_loading)
+                          envelope_method=method, curtailment_cost=curtailment_cost if method == "joint" else None, max_line_loading=max_line_loading, bookings=len(plan.bookings))
         writer.write_base(base, cs.dPower_Hindex.reset_index()[["p", "rp", "k"]].itertuples(index=False), max_line_loading)
+        writer.write_bookings(plan.bookings, booked_power(plan.bookings, base.timesteps))
 
         status.update(phase="build")
         if pool is not None:
             pool.start(model, base, plan)
             solver_options = solver_threads(solver_name, settings["solver"]["options"], 1)
         envelope_model = EnvelopeModel(model, base, plan, scale, solver_name, solver_options, max_line_loading=max_line_loading, method=method, curtailment_cost=curtailment_cost)
+        envelope_model.check_bookings()
 
         line_flows = settings["output"]["line_flows"]
         if method == "joint":
