@@ -5,7 +5,9 @@ For every selected node, the upper and lower operating envelope are computed: th
 (positive) and withdrawal (negative) at the node that the network can accommodate in each timestep. The dispatch of
 the solved base case stays fixed and a single balancing hub absorbs the additional power; all other hubs keep their
 profiles. Bookings (firm power booked at a node) are in use while the envelopes are computed: their injection for the
-upper envelopes, their withdrawal for the lower ones. Only the DC power flow is supported (no SOCP).
+upper envelopes, their withdrawal for the lower ones. A booking for a unit of the case study (generator, storage unit or
+import/export hub) replaces the dispatch of that unit in the base case, the base case itself stays unchanged. Only the
+DC power flow is supported (no SOCP).
 
 Settings (YAML), output files, status file and exit codes follow the contract of the Operating-Envelope-Dashboard
 (schema version SCHEMA_VERSION), see OperatingEnvelope.md.
@@ -60,7 +62,7 @@ DEFAULT_SETTINGS = {
     "solver": {"name": None, "options": {}},
     "output": {"line_flows": "limiting", "base_sqlite": False},
 }
-BOOKING_KEYS = ("name", "node", "p_min", "p_max", "k_start", "k_end")  # Entries of 'bookings'; p_min, p_max default to 0, the rest to null
+BOOKING_KEYS = ("name", "node", "unit", "p_min", "p_max", "k_start", "k_end")  # Entries of 'bookings'; p_min, p_max default to 0, the rest to null
 NODE_MODES = ("single", "list", "all", "zoi")
 ENVELOPE_METHODS = ("individual", "joint")
 LINE_FLOW_OPTIONS = ("all", "limiting", "none")
@@ -195,6 +197,7 @@ def check_settings(settings: dict) -> dict:
         if not isinstance(bookings, list):
             errors.append("bookings: must be a list")
         else:
+            units = {}  # Unit -> {index: (k_start, k_end)} of the bookings for it
             for index, booking in enumerate(bookings):
                 name = f"bookings[{index}]"
                 if not check_keys(name, booking, BOOKING_KEYS):
@@ -203,6 +206,8 @@ def check_settings(settings: dict) -> dict:
                     errors.append(f"{name}.node: required")
                 if booking.get("name") is not None and not isinstance(booking["name"], str):
                     errors.append(f"{name}.name: must be a text or null")
+                if booking.get("unit") is not None and (not isinstance(booking["unit"], str) or not booking["unit"]):
+                    errors.append(f"{name}.unit: must be the name of a generator, storage unit or hub, or null")
                 p_min, p_max = booking.get("p_min", 0), booking.get("p_max", 0)
                 if not is_number(p_max) or p_max < 0:
                     errors.append(f"{name}.p_max: must be a number of at least 0 (booked injection in MW)")
@@ -215,6 +220,13 @@ def check_settings(settings: dict) -> dict:
                     errors.append(f"{name}: k_start and k_end must be timestep names such as k0001 or null")
                 elif k_start is not None and k_end is not None and k_start > k_end:
                     errors.append(f"{name}: k_start must not be after k_end")
+                elif isinstance(booking.get("unit"), str):
+                    # A unit can be replaced by one booking at a time, otherwise its dispatch would be taken away twice
+                    for other, (start, end) in units.get(booking["unit"], {}).items():
+                        if (k_start is None or end is None or k_start <= end) and (start is None or k_end is None or start <= k_end):
+                            errors.append(f"{name}: unit '{booking['unit']}' is already booked in bookings[{other}] at overlapping timesteps")
+                            break
+                    units.setdefault(booking["unit"], {})[index] = (k_start, k_end)
 
         solver = settings.get("solver")
         if check_keys("solver", solver, DEFAULT_SETTINGS["solver"]):
@@ -277,26 +289,34 @@ def load_settings(config_path: str | Path) -> dict:
 @dataclasses.dataclass
 class Booking:
     """Booked power at a node: the upper envelopes are computed with the booked injection in use, the lower envelopes
-    with the booked withdrawal (e.g. a power plant books p_max, a storage p_min and p_max)."""
+    with the booked withdrawal (e.g. a power plant books p_max, a storage p_min and p_max). A booking for a unit of the
+    case study replaces its dispatch of the base case, otherwise the booked power is additional to the base case."""
     name: str
     node: str
     p_min: float  # MW, withdrawal (<= 0)
     p_max: float  # MW, injection (>= 0)
     k_start: str | None = None  # Booked from this timestep on (None: from the start)
     k_end: str | None = None  # Up to and including this timestep (None: up to the end)
+    unit: str | None = None  # Generator, storage unit or import/export hub at the node whose dispatch the booking replaces
 
     def active(self, k: str) -> bool:
         return (self.k_start is None or k >= self.k_start) and (self.k_end is None or k <= self.k_end)
 
 
-def booked_power(bookings: list[Booking], timesteps: list[tuple[str, str]]) -> dict[str, dict[str, np.ndarray]]:
-    """Booked power per node and bound (MW per timestep): injection for 'max', withdrawal (negative) for 'min'."""
+def booked_power(bookings: list[Booking], timesteps: list[tuple[str, str]], dispatch: dict[str, np.ndarray] = None) -> dict[str, dict[str, np.ndarray]]:
+    """Change of the injection by the bookings per node and bound compared to the base case (MW per timestep).
+
+    'max' holds the booked injection, 'min' the booked withdrawal (negative). For a booking with a unit, its dispatch in
+    the base case (dispatch: unit -> net output in MW per timestep) is taken away in both bounds while the booking is
+    active: a power plant without booked withdrawal is off in the lower envelopes.
+    """
     booked = {}
     for booking in bookings:
         values = booked.setdefault(booking.node, {bound: np.zeros(len(timesteps)) for bound in BOUNDS})
         active = np.array([booking.active(k) for _, k in timesteps], dtype=bool)
-        values["max"][active] += booking.p_max
-        values["min"][active] += booking.p_min
+        replaced = 0.0 if booking.unit is None else dispatch[booking.unit][active]
+        values["max"][active] += booking.p_max - replaced
+        values["min"][active] += booking.p_min - replaced
     return booked
 
 
@@ -337,6 +357,28 @@ def load_case_study(settings: dict) -> CaseStudy:
         printer.information(f"Test run: limiting timesteps to {k_start} - {k_end}")
         cs.filter_timesteps(k_start, k_end, True, False)
     return cs
+
+
+UNIT_TABLES = (("pEnableThermalGen", "dPower_ThermalGen", False), ("pEnableVRES", "dPower_VRES", False), ("pEnableStorage", "dPower_Storage", True))  # Module, table, storage
+
+
+def case_study_units(cs: CaseStudy) -> dict[str, tuple[str, bool]]:
+    """Units whose dispatch a booking can replace: unit -> (node, may book withdrawal).
+
+    Generators and storage units of the enabled modules, and import/export hubs connected to a single node (e.g. a
+    power plant given as a fixed import profile). Withdrawal can be booked for storage units and for hubs that export
+    in some timestep.
+    """
+    units = {}
+    for module, table, storage in UNIT_TABLES:
+        if cs.dPower_Parameters[module]:
+            units.update({str(unit): (str(node), storage) for unit, node in getattr(cs, table)["i"].items()})
+    if cs.dPower_Parameters["pEnablePowerImportExport"]:
+        for hub, profile in cs.dPower_ImportExport.groupby(level="hub"):
+            nodes = profile.index.get_level_values("i").unique()
+            if len(nodes) == 1:
+                units.setdefault(str(hub), (str(nodes[0]), bool((profile["ImpExpMinimum"] < 0).any())))
+    return units
 
 
 def validate_against_case_study(settings: dict, cs: CaseStudy) -> EnvelopePlan:
@@ -396,13 +438,24 @@ def validate_against_case_study(settings: dict, cs: CaseStudy) -> EnvelopePlan:
             raise EnvelopeError("DATA_ERROR", f"Profile of balancing hub '{hub}' ({violations.iloc[0]:.3f} MW at {rp}/{k}) lies outside its limits [{p_min}, {p_max}] MW",
                                 {"violations": int(len(violations))})
 
-    bookings = [Booking(name=booking.get("name") or booking["node"], node=booking["node"], p_min=float(booking.get("p_min", 0)), p_max=float(booking.get("p_max", 0)),
-                        k_start=booking.get("k_start"), k_end=booking.get("k_end")) for booking in settings["bookings"]]
+    bookings = [Booking(name=booking.get("name") or booking.get("unit") or booking["node"], node=booking["node"], p_min=float(booking.get("p_min", 0)), p_max=float(booking.get("p_max", 0)),
+                        k_start=booking.get("k_start"), k_end=booking.get("k_end"), unit=booking.get("unit")) for booking in settings["bookings"]]
     unknown = sorted({booking.node for booking in bookings} - set(buses))
     if unknown:
         raise EnvelopeError("DATA_ERROR", f"Unknown node(s) in bookings: {', '.join(unknown)}")
     if any(booking.node == hub_node for booking in bookings):
         raise EnvelopeError("DATA_ERROR", f"Node '{hub_node}' connects the balancing hub '{hub}' and cannot have a booking (the hub would balance it on the spot)")
+    units = case_study_units(cs)
+    for booking in bookings:
+        if booking.unit is None:
+            continue
+        if booking.unit not in units:
+            raise EnvelopeError("DATA_ERROR", f"Booking '{booking.name}': unknown unit '{booking.unit}' (generators and storage units of the enabled modules, import/export hubs at a single node)")
+        node, withdraws = units[booking.unit]
+        if node != booking.node:
+            raise EnvelopeError("DATA_ERROR", f"Booking '{booking.name}': unit '{booking.unit}' is at node '{node}', not at '{booking.node}'")
+        if booking.p_min < 0 and not withdraws:
+            raise EnvelopeError("DATA_ERROR", f"Booking '{booking.name}': unit '{booking.unit}' cannot book withdrawal (p_min), only storage units and hubs that export can")
 
     return EnvelopePlan(nodes=nodes, hub=hub, hub_node=hub_node, p_min=p_min, p_max=p_max, test_run=settings["time"]["k_start"] is not None, bookings=bookings)
 
@@ -476,12 +529,14 @@ class BaseCase:
     pmax: np.ndarray  # Capacity per line: pPmax, for candidate lines times their (possibly relaxed) investment
     line_flows: np.ndarray  # Lines x timesteps
     nodes: dict[str, dict[str, np.ndarray]]  # Node -> NODE_SERIES (each per timestep)
+    units: dict[str, np.ndarray] = dataclasses.field(default_factory=dict)  # Unit replaced by a booking -> net output (generation minus charging, import of a hub) per timestep
 
 
 NODE_SERIES = ("p_base", "demand", "pns", "eps", "imp_exp", "generation", "storage")  # Columns of base_node after the key
 
 
-def collect_base_case(model: pyo.ConcreteModel, scale: float) -> BaseCase:
+def collect_base_case(model: pyo.ConcreteModel, scale: float, units: list[str] = ()) -> BaseCase:
+    """Values of the solved base case; units: units replaced by bookings, whose dispatch is needed as well."""
     timesteps = [(rp, k) for rp in model.rp for k in model.k]
     lines, capacity = [], []
     for line in model.la:
@@ -520,7 +575,16 @@ def collect_base_case(model: pyo.ConcreteModel, scale: float) -> BaseCase:
             "generation": generation[node],
             "storage": storage[node],  # Charging of storage units
         }
-    return BaseCase(timesteps=timesteps, lines=lines, pmax=pmax, line_flows=flows, nodes=nodes)
+
+    def output(unit) -> np.ndarray:
+        """Generation minus charging of a unit, or the import of a hub (MW per timestep); unused variables count as zero."""
+        if unit not in model.g:
+            return sum(per_node(model.vImpExp, [(connection, connection[1]) for connection in model.hubConnections if connection[0] == unit]).values())
+        storage_unit = hasattr(model, "storageUnits") and unit in model.storageUnits
+        return np.array([(pyo.value(model.vGenP[rp, k, unit], exception=False) or 0.0) - (pyo.value(model.vConsump[rp, k, unit], exception=False) or 0.0 if storage_unit else 0.0)
+                         for rp, k in timesteps], dtype=float) / scale
+
+    return BaseCase(timesteps=timesteps, lines=lines, pmax=pmax, line_flows=flows, nodes=nodes, units={unit: output(unit) for unit in units})
 
 
 ########################################################################################################################
@@ -660,8 +724,9 @@ class EnvelopeModel:
         # variables by their value in constraints, so unfixing them later would have no effect
 
         # Bookings: fixed injection at their nodes, balanced by the hub like the envelopes. The upper envelopes use the
-        # booked injection, the lower envelopes the booked withdrawal; vOEBooking switches them on per bound (share 1)
-        self.booked = booked_power(plan.bookings, base.timesteps)
+        # booked injection, the lower envelopes the booked withdrawal; vOEBooking switches them on per bound (share 1).
+        # A booking for a unit replaces its dispatch: the change is the booked power minus the unit's output in the base case
+        self.booked = booked_power(plan.bookings, base.timesteps, base.units)
         self.booking_vars = {bound: [] for bound in BOUNDS}
         self.booking_positions = {bound: [] for bound in BOUNDS}  # Timestep of each variable in booking_vars
         if self.booked:
@@ -1046,7 +1111,7 @@ class EnvelopeWriter:
         CREATE TABLE envelope_line_flow (node TEXT, bound TEXT, i TEXT, j TEXT, c TEXT, flow BLOB, PRIMARY KEY (node, bound, i, j, c));
         CREATE TABLE joint_target (bound TEXT PRIMARY KEY, target BLOB);
         CREATE TABLE joint_reduction (node TEXT, bound TEXT, reduction BLOB, PRIMARY KEY (node, bound));
-        CREATE TABLE booking (name TEXT, node TEXT, p_min REAL, p_max REAL, k_start TEXT, k_end TEXT);
+        CREATE TABLE booking (name TEXT, node TEXT, p_min REAL, p_max REAL, k_start TEXT, k_end TEXT, unit TEXT);
         CREATE TABLE booking_node (node TEXT, bound TEXT, p BLOB, PRIMARY KEY (node, bound));
     """
     SHARED = "*"  # Node of hub exchange and line flows that belong to all nodes (joint envelope)
@@ -1073,9 +1138,10 @@ class EnvelopeWriter:
         c.commit()
 
     def write_bookings(self, bookings: list[Booking], booked: dict[str, dict[str, np.ndarray]]) -> None:
-        """Bookings as set and the booked power per node and bound (MW per timestep, summed over its bookings)."""
+        """Bookings as set and the change of the injection per node and bound compared to the base case (MW per
+        timestep, summed over its bookings; for bookings with a unit minus the unit's output in the base case)."""
         c = self.connection
-        c.executemany("INSERT INTO booking VALUES (?, ?, ?, ?, ?, ?)", [(b.name, b.node, b.p_min, b.p_max, b.k_start, b.k_end) for b in bookings])
+        c.executemany("INSERT INTO booking VALUES (?, ?, ?, ?, ?, ?, ?)", [(b.name, b.node, b.p_min, b.p_max, b.k_start, b.k_end, b.unit) for b in bookings])
         c.executemany("INSERT INTO booking_node VALUES (?, ?, ?)", [(node, bound, _blob(values[bound])) for node, values in booked.items() for bound in BOUNDS])
         c.commit()
 
@@ -1155,7 +1221,8 @@ def compute_envelopes(settings: dict, output_dir: Path, status: StatusWriter, ru
                         f"lines loaded up to {max_line_loading:.0%}")
     for booking in plan.bookings:
         window = "" if booking.k_start is None and booking.k_end is None else f" from {booking.k_start or 'start'} to {booking.k_end or 'end'}"
-        printer.information(f"Booking '{booking.name}' at node {booking.node}: injection {booking.p_max:g} MW, withdrawal {abs(booking.p_min):g} MW{window}")
+        replaces = "" if booking.unit is None else f", replaces unit {booking.unit}"
+        printer.information(f"Booking '{booking.name}' at node {booking.node}{replaces}: injection {booking.p_max:g} MW, withdrawal {abs(booking.p_min):g} MW{window}")
 
     pool = None
     writer = None
@@ -1167,7 +1234,7 @@ def compute_envelopes(settings: dict, output_dir: Path, status: StatusWriter, ru
         status.update(phase="base")
         model = solve_base_case(cs, solver_name, solver_options)
         scale = cs.power_scaling_factor
-        base = collect_base_case(model, scale)
+        base = collect_base_case(model, scale, [booking.unit for booking in plan.bookings if booking.unit is not None])
         if settings["output"]["base_sqlite"]:
             start_time = time.time()
             SQLiteWriter.model_to_sqlite(model, str(output_dir / "base.sqlite"))
@@ -1177,7 +1244,7 @@ def compute_envelopes(settings: dict, output_dir: Path, status: StatusWriter, ru
         writer.write_meta(schema_version=SCHEMA_VERSION, run_id=run_info["run_id"], lego_commit=run_info["lego_commit"], balancing_hub=plan.hub, balancing_node=plan.hub_node,
                           envelope_method=method, curtailment_cost=curtailment_cost if method == "joint" else None, max_line_loading=max_line_loading, bookings=len(plan.bookings))
         writer.write_base(base, cs.dPower_Hindex.reset_index()[["p", "rp", "k"]].itertuples(index=False), max_line_loading)
-        writer.write_bookings(plan.bookings, booked_power(plan.bookings, base.timesteps))
+        writer.write_bookings(plan.bookings, booked_power(plan.bookings, base.timesteps, base.units))
 
         status.update(phase="build")
         if pool is not None:

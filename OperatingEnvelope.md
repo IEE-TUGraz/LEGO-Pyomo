@@ -49,6 +49,15 @@ booked node itself. This simple rule is exact where the booking and the envelope
 parts of the network). In meshes, a booking can relieve a line that limits another node in the other direction; the
 rule does not account for that (the envelope is then slightly optimistic while the booking is not in use).
 
+A booking with `unit` replaces the dispatch of that unit instead of adding to it, for the envelopes only. The unit is a
+generator or storage unit of the enabled modules or an import/export hub connected only to the booked node (e.g. a
+power plant given as a fixed import profile). The base case is solved with the unit as usual, and while the booking is
+active the envelopes use the booked power in place of the unit's output in the base case (generation minus charging,
+or the import of the hub). The change of the node's injection is `p_max − output` for the upper and `p_min − output`
+for the lower envelopes, so a power plant (no `p_min`) is off in the lower envelopes and a storage unit charges with
+`p_min`. Only storage units and hubs that export in some timestep may book withdrawal, and a unit may be in one booking
+at a time. Outside the booking's time window the unit keeps its dispatch of the base case.
+
 Before the envelopes, one LP per bound checks that the network can take the bookings: every timestep may use a share
 between 0 and 1 of its bookings, and the share is maximised. If it is below 1 anywhere, the run stops with
 `INFEASIBLE` and the timesteps and limiting elements (otherwise every envelope LP would be infeasible as a whole).
@@ -114,7 +123,8 @@ Example: [`OperatingEnvelope.example.yml`](OperatingEnvelope.example.yml)
 | `parallel.cores` | int ≥ 1 | `1` | Processes computing nodes simultaneously (see *Parallel computation*) |
 | `bookings` | list | `[]` | Booked power at nodes (see *Bookings*), entries as below |
 | `bookings[].node` | node | – (required) | Node of the booking; not the node of the balancing hub |
-| `bookings[].name` | string \| null | `null` (= node) | Name in the output |
+| `bookings[].name` | string \| null | `null` (= unit, else node) | Name in the output |
+| `bookings[].unit` | unit \| null | `null` | Generator, storage unit or import/export hub at the node whose dispatch the booking replaces in the envelopes; `null` = the booked power is additional |
 | `bookings[].p_max` | float ≥ 0 | `0` | Booked injection in MW, in use for the upper envelopes |
 | `bookings[].p_min` | float ≤ 0 | `0` | Booked withdrawal in MW (negative), in use for the lower envelopes; `p_min` or `p_max` must not be 0 |
 | `bookings[].k_start`, `bookings[].k_end` | timestep \| null | `null` | Booked from / up to and including this timestep; `null` = from the start / up to the end |
@@ -132,7 +142,8 @@ Layers (later wins): the defaults above → `<case_study>/OperatingEnvelope.yml`
 
 Settings errors (`SETTINGS_ERROR`): unknown keys, wrong types, `schema_version`, `p_min > p_max`, incomplete time window,
 unknown `envelope.method`, `curtailment_cost ≤ 0`, `max_line_loading` outside (0, 1], `parallel.cores` not an integer ≥ 1,
-bookings without node, with `p_max < 0`, `p_min > 0`, both 0, or `k_start` after `k_end`.
+bookings without node, with `p_max < 0`, `p_min > 0`, both 0, or `k_start` after `k_end`, and bookings of the same
+unit at overlapping timesteps.
 
 Data errors (`DATA_ERROR`), all before the base case is built:
 
@@ -145,6 +156,8 @@ Data errors (`DATA_ERROR`), all before the base case is built:
 - unknown timesteps or `k_start` after `k_end`
 - bookings at unknown nodes or at the node of the balancing hub, or with unknown timesteps (checked against the whole
   case study, so a booking may lie outside the window of a test run)
+- bookings with a unit that is unknown (or its module is disabled, or a hub at several nodes), lies at another node,
+  or books withdrawal without being a storage unit or a hub that exports
 
 Bookings that the network cannot take are reported as `INFEASIBLE` after the base case (section *Bookings*).
 
@@ -193,8 +206,8 @@ Time series stored as `BLOB` are little-endian `float32` arrays ordered by `time
 | `envelope_line_flow` | `node`, `bound`, `i`, `j`, `c`, `flow` (BLOB) | `(node, bound, i, j, c)` |
 | `joint_target` | `bound`, `target` (BLOB; `joint` only: common target, withdrawal negative) | `bound` |
 | `joint_reduction` | `node`, `bound`, `reduction` (BLOB; `joint` only: artificial demand/generation, ≥ 0) | `(node, bound)` |
-| `booking` | `name`, `node`, `p_min`, `p_max`, `k_start`, `k_end` (the bookings as set; empty without bookings) | – |
-| `booking_node` | `node`, `bound`, `p` (BLOB; booked power in use for this bound, summed over the bookings of the node, 0 outside their time window) | `(node, bound)` |
+| `booking` | `name`, `node`, `p_min`, `p_max`, `k_start`, `k_end`, `unit` (the bookings as set; empty without bookings) | – |
+| `booking_node` | `node`, `bound`, `p` (BLOB; change of the node's injection by its bookings for this bound compared to the base case: the booked power, minus the output of replaced units; 0 outside their time window) | `(node, bound)` |
 
 - `p_min` / `p_max`: additional power relative to the base case and the bookings (`p_min ≤ 0 ≤ p_max`); absolute range
   of the net injection: `p_base + p_min` to `p_base + p_max`, at a booked node plus `booking_node.p` of the bound.

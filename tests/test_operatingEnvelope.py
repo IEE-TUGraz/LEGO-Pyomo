@@ -208,6 +208,9 @@ def test_time_window_marks_test_run(tmp_path, case_study):
     ({"bookings": [{"node": "Node_99", "p_max": 1.0}]}, "Unknown node(s) in bookings"),
     ({"bookings": [{"node": HUB_NODE, "p_max": 1.0}]}, "cannot have a booking"),
     ({"bookings": [{"node": "Node_3", "p_max": 1.0, "k_start": "k9999"}]}, "unknown timestep"),
+    ({"bookings": [{"node": "Node_3", "unit": "Unit_X", "p_max": 1.0}]}, "unknown unit 'Unit_X'"),
+    ({"bookings": [{"node": "Node_3", "unit": "OCGT_5", "p_max": 1.0}]}, "unit 'OCGT_5' is at node 'Node_4', not at 'Node_3'"),
+    ({"bookings": [{"node": "Node_4", "unit": "OCGT_5", "p_min": -1.0, "p_max": 1.0}]}, "cannot book withdrawal (p_min), only storage units and hubs that export can"),
 ])
 def test_invalid_data_fails_before_solving(tmp_path, case_study, overrides, message):
     config = write_settings(tmp_path / "settings.yml", case_study, overrides)
@@ -358,7 +361,9 @@ def test_parallel_run_matches_serial_run(tmp_path, case_study, example_run):
 
 def test_check_settings_checks_bookings():
     settings = oe.merge_settings({"case_study": "x", "nodes": {"mode": "all"}, "balancing": {"hub": "H"},
-                                  "bookings": [{"node": "Node_3", "p_max": -1, "p_min": 2}, {"node": "Node_4"}, {"p_max": 5, "k_start": "k0005", "k_end": "k0002", "size": 1}]})
+                                  "bookings": [{"node": "Node_3", "p_max": -1, "p_min": 2}, {"node": "Node_4"}, {"p_max": 5, "k_start": "k0005", "k_end": "k0002", "size": 1},
+                                               {"node": "Node_4", "unit": 7, "p_max": 1}, {"node": "Node_4", "unit": "OCGT_5", "p_max": 1, "k_end": "k0004"},
+                                               {"node": "Node_4", "unit": "OCGT_5", "p_max": 2, "k_start": "k0005"}, {"node": "Node_4", "unit": "OCGT_5", "p_max": 3, "k_start": "k0004"}]})
 
     with pytest.raises(oe.EnvelopeError) as error:
         oe.check_settings(settings)
@@ -368,7 +373,9 @@ def test_check_settings_checks_bookings():
                                              "bookings[1]: p_min or p_max must not be 0",
                                              "bookings[2].size: unknown setting",
                                              "bookings[2].node: required",
-                                             "bookings[2]: k_start must not be after k_end"]
+                                             "bookings[2]: k_start must not be after k_end",
+                                             "bookings[3].unit: must be the name of a generator, storage unit or hub, or null",
+                                             "bookings[6]: unit 'OCGT_5' is already booked in bookings[4] at overlapping timesteps"]
 
 
 BOOKED_PLANT, BOOKED_STORAGE = "Node_6", "Node_4"
@@ -444,6 +451,83 @@ def test_booking_the_network_cannot_take_fails_with_its_timesteps(tmp_path, case
     assert error["code"] == "INFEASIBLE" and "cannot take the booked injection" in error["message"]
     assert error["details"]["bound"] == "max" and error["details"]["limits"]
     assert error["details"]["timesteps"] and all(timestep.rsplit("/", 1)[1] in ("k0003", "k0004") for timestep in error["details"]["timesteps"])
+
+
+def test_units_a_booking_can_replace(case_study):
+    units = oe.case_study_units(CaseStudy(str(case_study) + "/"))
+
+    assert units["OCGT_5"] == ("Node_4", False) and units["RoR1"] == ("Node_1", False)  # Generators book injection only
+    assert units["BESS3"] == ("Node_5", True)
+    assert units["Hub_DE"] == ("Node_1", True)  # Hub at a single node, exports in some timesteps
+
+
+def test_booking_with_hub_replaces_its_exchange(tmp_path, case_study):
+    """Hub_DE imports 1 to 313 MW at Node_1 in the base case; booked at 20 MW, the network cannot take the reduction."""
+    config = write_settings(tmp_path / "settings.yml", case_study, {"nodes": {"mode": "single", "list": ["Node_3"]}, "time": {"k_start": "k0001", "k_end": "k0004"},
+                                                                    "bookings": [{"node": "Node_1", "unit": "Hub_DE", "p_max": 20.0}]})
+
+    assert oe.main(["--config", str(config), "--output", str(tmp_path / "run")]) == 3
+
+    with sqlite3.connect(tmp_path / "run" / "envelopes.sqlite") as connection:  # Bookings are written before they are checked
+        imports = np.array([value for value, in connection.execute("SELECT b.imp_exp FROM base_node b JOIN timestep t ON b.rp = t.rp AND b.k = t.k WHERE b.node = 'Node_1' ORDER BY t.idx")])
+        stored = {bound: np.frombuffer(p, "<f4") for bound, p in connection.execute("SELECT bound, p FROM booking_node WHERE node = 'Node_1'")}
+    assert imports.max() > 20.0  # Node_1 has no other hub, so its imports are those of Hub_DE
+    assert np.allclose(stored["max"], 20.0 - imports, atol=1e-3) and np.allclose(stored["min"], -imports, atol=1e-3)
+    assert json.loads((tmp_path / "run" / "status.json").read_text())["error"]["code"] == "INFEASIBLE"
+
+
+@pytest.fixture(scope="module")
+def unit_booking_run(tmp_path_factory, case_study) -> tuple[Path, list[dict]]:
+    """Bookings that replace units running in the base case: the run-of-river plant RoR1 at Node_1 (12 MW in the base
+    case; injection only, from k0003 on) and the battery BESS3 at Node_5 (both directions, k0007 to k0009, where it
+    charges and discharges in the base case and the network takes the swing to the booked power)."""
+    bookings = [{"node": "Node_1", "unit": "RoR1", "p_max": 30.0, "k_start": "k0003"},
+                {"name": "Speicher", "node": "Node_5", "unit": "BESS3", "p_min": -20.0, "p_max": 20.0, "k_start": "k0007", "k_end": "k0009"}]
+    folder = tmp_path_factory.mktemp("unit_bookings")
+    config = write_settings(folder / "settings.yml", case_study, {"nodes": {"mode": "list", "list": ["Node_3", "Node_5"]}, "bookings": bookings, "output": {"base_sqlite": True}})
+    assert oe.main(["--config", str(config), "--output", str(folder / "run")]) == 0
+    return folder / "run", bookings
+
+
+def test_bookings_with_unit_replace_its_dispatch(unit_booking_run, case_study, example_run):
+    run, bookings = unit_booking_run
+    nodes, booked_nodes = ["Node_3", "Node_5"], ["Node_1", "Node_5"]
+    base_flows, pmax, sensitivity = _network(run, case_study, nodes + booked_nodes)
+    scale = CaseStudy(str(case_study) + "/").power_scaling_factor
+    with sqlite3.connect(run / "envelopes.sqlite") as connection:
+        timesteps = connection.execute("SELECT rp, k FROM timestep ORDER BY idx").fetchall()
+        stored = {(node, bound): np.frombuffer(p, "<f4") for node, bound, p in connection.execute("SELECT node, bound, p FROM booking_node")}
+        units = [row[0] for row in connection.execute("SELECT unit FROM booking ORDER BY rowid")]
+        lines = connection.execute("SELECT i, j, c FROM line ORDER BY rowid").fetchall()
+        flows = {(node, bound, i, j, c): np.frombuffer(flow, "<f4").astype(float) for node, bound, i, j, c, flow in connection.execute("SELECT node, bound, i, j, c, flow FROM envelope_line_flow")}
+    with sqlite3.connect(run / "base.sqlite") as connection:
+        def output(unit: str) -> np.ndarray:
+            generation = {(rp, k): value for rp, k, value in connection.execute('SELECT rp, k, "values" FROM vGenP WHERE g = ?', (unit,))}
+            charging = {(rp, k): value for rp, k, value in connection.execute('SELECT rp, k, "values" FROM vConsump WHERE storageUnits = ?', (unit,))}
+            return np.array([generation[timestep] - charging.get(timestep, 0.0) for timestep in timesteps]) / scale
+
+        dispatch = {booking["unit"]: output(booking["unit"]) for booking in bookings}
+    active = {booking["unit"]: np.array([booking.get("k_start", "") <= k <= booking.get("k_end", "k9999") for _, k in timesteps]) for booking in bookings}
+    assert units == ["RoR1", "BESS3"] and not active["RoR1"].all()
+    assert np.all(dispatch["RoR1"] > 0)
+    battery = dispatch["BESS3"][active["BESS3"]]
+    assert battery.min() < 0 < battery.max()  # Charges and discharges while it is booked
+
+    # Change of the injection: the booked power instead of the unit's output, the plant off in the lower envelopes
+    booked = {bound: np.zeros_like(base_flows) for bound in oe.BOUNDS}
+    for booking, node in zip(bookings, booked_nodes):
+        for bound in oe.BOUNDS:
+            change = (booking.get(f"p_{bound}", 0.0) - dispatch[booking["unit"]]) * active[booking["unit"]]
+            assert np.allclose(stored[(node, bound)], change, atol=1e-3), (node, bound)
+            booked[bound] += sensitivity[:, [len(nodes) + booked_nodes.index(node)]] * change
+
+    for column, node in enumerate(nodes):
+        envelope = read_envelope(run, node)
+        assert np.allclose(envelope["p_base"], read_envelope(example_run, node)["p_base"], atol=1e-3)  # The base case stays unchanged
+        for bound, index in (("max", 1), ("min", 0)):
+            assert np.allclose(envelope[f"p_{bound}"], _envelope_of(base_flows, pmax, sensitivity[:, column], start=base_flows + booked[bound])[index], atol=1e-2), (node, bound)
+            at_envelope = np.array([flows[(node, bound, i, j, c)] for i, j, c in lines])
+            assert np.allclose(at_envelope, base_flows + booked[bound] + sensitivity[:, [column]] * envelope[f"p_{bound}"], atol=1e-2), (node, bound)
 
 
 def test_restore_variable_values_matches_indices_in_other_order():
