@@ -1,19 +1,19 @@
-"""Run an MK experiment grid in a task pool - whole-node Slurm workers (submit-workers, pool.py), workers started by
-hand - or locally (see README.md, section "Cluster runs").
+"""Run an MK experiment grid (experiments/<config>.toml) in a task pool - whole-node Slurm workers (submit-workers,
+pool.py), workers started by hand - or locally (see README.md, section "cluster.py").
 
-    python research/MK/cluster.py status   experiment [--list STATE] [--filter PATTERN]
-    python research/MK/cluster.py restart  experiment [PATTERN ...] [--failed] [--with-dependents]
-    python research/MK/cluster.py resources experiment [--mem-factor 1.3] [--time-factor 2]
-    python research/MK/cluster.py log      experiment KEY
-    python research/MK/cluster.py attempts experiment [PATTERN ...] [--outcome evicted|preempted|failed|interrupted|done]
-    python research/MK/cluster.py cancel   experiment
-    python research/MK/cluster.py submit-workers experiment [--workers N] [--estimate-only] [--dry-run]
-    python research/MK/cluster.py worker   experiment [PATTERN ...] [--cores N] [--mem 700G] [--hours H] [--log] [--detach]
-    python research/MK/cluster.py stop     experiment [--host NAME ...] [--now]
-    python research/MK/cluster.py local    experiment PATTERN ... [--jobs N] [--with-deps] [--keep-going] [--log-dir DIR] [--dry-run]
+    python research/MK/cluster.py status   CONFIG [--list STATE] [--filter PATTERN]
+    python research/MK/cluster.py restart  CONFIG [PATTERN ...] [--failed] [--with-dependents]
+    python research/MK/cluster.py resources CONFIG [--mem-factor 1.3] [--time-factor 2]
+    python research/MK/cluster.py log      CONFIG KEY
+    python research/MK/cluster.py attempts CONFIG [PATTERN ...] [--outcome evicted|preempted|failed|interrupted|done]
+    python research/MK/cluster.py cancel   CONFIG
+    python research/MK/cluster.py submit-workers CONFIG [--workers N] [--estimate-only] [--dry-run]
+    python research/MK/cluster.py worker   CONFIG [PATTERN ...] [--cores N] [--mem 700G] [--hours H] [--log] [--detach]
+    python research/MK/cluster.py stop     CONFIG [--host NAME ...] [--now]
+    python research/MK/cluster.py local    CONFIG PATTERN ... [--jobs N] [--with-deps] [--keep-going] [--log-dir DIR] [--dry-run]
 
-Run from the repo root on the login node (`local`, `worker` on the Windows servers: on any machine
-with the conda env active). Standard library only (Python >= 3.11 for tomllib).
+CONFIG: a TOML file or its name in experiments/ (RTS-GMLC, NREL-118). Run from the repo root: on the Slurm login node,
+or (`local`, `worker` on workstations) on any machine with the conda env active. Standard library only (Python >= 3.11).
 """
 import argparse
 import datetime
@@ -269,7 +269,7 @@ def build_plan(cfg: dict) -> dict:
 
     evaluate = cfg.get("evaluate")
     if evaluate is not None:
-        cmd = ["python", "research/MK/EvaluateMarkov.py", *evaluate.get("args", ["all", "--no-show"])]
+        cmd = ["python", evaluate.get("script", "research/MK/EvaluateMarkov.py"), *evaluate.get("args", ["all", "--no-show"])]
         if evaluate.get("output_dir"):
             cmd += ["--output-dir", evaluate["output_dir"]]
         add("evaluate", "evaluate", 1, cmd, _resources(cfg, "evaluate", "evaluate"), [])
@@ -589,7 +589,7 @@ def cmd_resources(args) -> None:
         for key, st, limit in g["limit"]:
             print(f"{'':<10} {'':<15} !! {key.removeprefix(f'{dataset}/')}: {st} at {limit} - "
                   + (f"this class needs more than {limit}" if st in ("OUT_OF_MEMORY", "TIMEOUT") else "retried (lower bound for the estimate)"))
-    print("\nSet these per dataset in [resources.<class>] of the full experiment's TOML. The pilot covers only its grid points "
+    print("\nSet these per dataset in [resources.<class>] of the experiment's TOML. A test run covers only its grid points "
           "(largest RP models); solve times vary more across demand levels / TMs than memory - keep a margin on time.")
 
 
@@ -1606,7 +1606,7 @@ def main():
                    help="Only attempts with this outcome (repeatable; default: evicted, preempted, failed, interrupted)")
     p.set_defaults(func=cmd_attempts)
     p = sub.add_parser("local", help="Run tasks on this machine without Slurm (sequentially, in dependency order)")
-    p.add_argument("config", help="TOML experiment file or its name, e.g. pilot")
+    p.add_argument("config", help="TOML experiment file or its name, e.g. RTS-GMLC")
     p.add_argument("patterns", nargs="+", help="Glob patterns of task keys, e.g. 'TX-123BT/sd1/prepare' or '*/prepare'")
     p.add_argument("--with-deps", action="store_true", help="Also run the tasks the selected ones depend on (finished ones are skipped by --no-overwrite)")
     p.add_argument("-j", "--jobs", type=int, default=1, help="Run up to N tasks at once, each as soon as its dependencies have finished (default 1)")
@@ -1617,7 +1617,7 @@ def main():
     p.add_argument("--dry-run", action="store_true", help="Print the commands only")
     p.set_defaults(func=cmd_local)
     p = sub.add_parser("worker", help="Run the shared task pool of a config on this machine (packs tasks by memory estimate and cores)")
-    p.add_argument("config", help="TOML experiment file or its name, e.g. experiment")
+    p.add_argument("config", help="TOML experiment file or its name, e.g. RTS-GMLC")
     p.add_argument("patterns", nargs="*", help="Only these tasks (glob patterns; default: all). Dependencies outside the selection count as done")
     p.add_argument("--cores", type=int, help="Cores to use (default: all CPUs of this machine; on Windows its physical cores)")
     p.add_argument("--mem", help="Memory to use, e.g. 700G (default: this machine's RAM); [pool] mem_fraction of it is packed")
@@ -1641,7 +1641,7 @@ def main():
     p.add_argument("--dry-run", action="store_true", help="Only show the matching workers")
     p.set_defaults(func=cmd_stop)
     p = sub.add_parser("submit-workers", help="Submit whole-node worker jobs for the task pool; each submits its successor after [pool] chain_after_hours")
-    p.add_argument("config", help="TOML experiment file or its name, e.g. experiment")
+    p.add_argument("config", help="TOML experiment file or its name, e.g. RTS-GMLC")
     p.add_argument("--workers", type=int, help="Number of worker chains (default: [pool] workers or 3); can be repeated later to add more")
     p.add_argument("--estimate-only", action="store_true", help="Only print the estimated remaining work")
     p.add_argument("--dry-run", action="store_true", help="Print the job script and sbatch calls without submitting")

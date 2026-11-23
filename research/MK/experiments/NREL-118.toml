@@ -1,0 +1,46 @@
+# NREL-118 runs of the Markov-Transition paper: first 122 days (--limitK k0001-k2928), MIP gap 0.5 %, on Windows
+# workstations that share one clone of the repo on a network drive (one worker per workstation, started by hand; see
+# research/MK/README.md, "Running the paper's experiments"):
+#   python research/MK/cluster.py worker NREL-118 --detach
+#   python research/MK/cluster.py status NREL-118          # / stop / restart, from any workstation
+# The last task extracts the data of the figures into results/NREL-118/ (evaluate_paper.py extract).
+name = "NREL-118"   # pool and logs go to research/MK/runs/<name>/ in the shared clone
+
+[markov]
+args = ["--network", "TP", "--mip-gap", "0.005", "--limitK", "k0001-k2928"]   # model options of every solve
+node_file_start = { default = 8 }   # Gurobi NodefileStart (GB), the same for all solves (affects runtimes)
+
+[grid]
+datasets = ["data/NREL-118"]
+stretch_demand = [1.0, 0.5, 0.7, 0.9]
+clusters = [3, 5, 7, 14, 21, 28]
+tm = ["base", "shift:1", "shift:2"]                  # base = original TM; shift:N = every TM row shifted by N
+edges = ["NoEnf", "Cyclic", "Markov"]                # Truth (Reference-Case) is added automatically
+tasks = ["main", "operational", "regret", "invest-regret", "operational-regret",
+         "original-invest-regret", "original-regret"]   # original-* only for the base TM
+truth_original = true                                    # one Original Truth per demand level
+
+# Resources per task (priors of the task pool's estimates). All solves use the same cpus (comparable work units); a
+# worker never starts a task with more cpus than its cores or a memory estimate above its RAM.
+[resources.prepare]
+default = { cpus = 8, mem = "8G", time = "02:00:00" }
+[resources.evaluate]
+default = { cpus = 16, mem = "100G", time = "12:00:00" }
+[resources.truth-original]
+default = { cpus = 8, mem = "28G", time = "02:00:00" }
+[resources.rp]
+default = { cpus = 8, mem = "18G", time = "00:50:00" }
+[resources.full]
+default = { cpus = 8, mem = "28G", time = "01:00:00" }
+
+[pool]
+seed_runs = []
+mem_fraction = 0.9             # share of the RAM that tasks are packed into
+idle_hours = 96                # a worker without anything to run waits this long before it exits
+node_dir = "C:/gurobi-nodes"   # Gurobi node files - a large, fast local disk of each workstation
+spool_dir = "C:/mk-spool"      # local-first writes: logs, outputs and results survive a dropped network-drive connection
+
+[evaluate]
+script = "research/MK/paper/evaluate_paper.py"
+args = ["extract", ".", "--dataset", "NREL-118"]
+output_dir = "results/NREL-118"

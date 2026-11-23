@@ -34,7 +34,7 @@ sys.path.insert(0, str(REPO))
 MARKOV = Path(__file__).resolve().parents[2] / "Markov.py"
 REFERENCE_FILE = Path(__file__).resolve().parent / "workunit_reference.json"
 
-# Options of the experiment runs (experiment-win-gap0.5.toml / experiment.toml), threads fixed for comparability
+# Options of the experiment runs (experiments/*.toml), threads fixed for comparability
 COMMON_ARGS = ["--reuse-inputfiles", "--network", "TP", "--threads", "8", "--node-file-start", "8", "--task", "main"]
 # (name, stretch demand, clusters, shift TM, edge, MIP gap): every edge handling and TM shift (0, 1, 2) at least once,
 # from a root-node-only solve up to B&B trees with ~7000 nodes; shortest first. ~20 min on an otherwise idle current

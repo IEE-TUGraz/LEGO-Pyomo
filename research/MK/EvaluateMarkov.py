@@ -1064,7 +1064,8 @@ def plot_unit_commitment(sqlite_files, case_labels, case_study_folder=None, numb
     plot_prefix = base[:-len(label_suffix)] if base.endswith(label_suffix) else base
     plot_file = f"{plot_prefix}-unit_commitment.png"
     plt.savefig(plot_file)
-    printer.information(f"Saved unit commitment plot to '{plot_file}'")
+    plt.savefig(f"{plot_prefix}-unit_commitment.pdf")  # vector version for the paper (Fig. of the illustrative case)
+    printer.information(f"Saved unit commitment plot to '{plot_file}' (and .pdf)")
 
     if not no_show:
         plt.show()

@@ -1,4 +1,4 @@
-"""cluster.py: config validation on the real experiment.toml, submit-workers dry run, resources of a Slurm run, sbatch."""
+"""cluster.py: config validation on the real experiment configs, submit-workers dry run, resources of a Slurm run, sbatch."""
 import json
 import os
 import tomllib
@@ -9,8 +9,9 @@ import cluster
 import pool
 
 
-def test_experiment_config_node_file_start_and_cpus_per_dataset():
-    _, cfg = cluster._load_config("experiment")
+@pytest.mark.parametrize("config", ["RTS-GMLC", "NREL-118"])
+def test_experiment_config_node_file_start_and_cpus_per_dataset(config):
+    _, cfg = cluster._load_config(config)
     plan = cluster.build_plan(cfg)
     for dataset in cfg["grid"]["datasets"]:
         name = dataset.split("/")[-1]
@@ -19,29 +20,29 @@ def test_experiment_config_node_file_start_and_cpus_per_dataset():
         assert len(values) == 1, f"{name}: NodefileStart must be the same for all its solves ({values})"
         assert len({t["res"]["cpus"] for t in solves}) == 1
     assert "@NODEFILESTART@" not in json.dumps(plan)
+    assert plan["evaluate"]["cmd"].startswith("python research/MK/paper/evaluate_paper.py extract")
 
 
 def test_dataset_weights_are_part_of_the_plan():
     """Running workers reload a config only when its plan hash changes: the weights must change it."""
-    _, cfg = cluster._load_config("experiment")
+    _, cfg = cluster._load_config("RTS-GMLC")
     pcfg = {k: v for k, v in cfg["pool"].items() if k not in ("dataset_weights", "rank_offset_hours")}
     plans = [cluster.build_plan({**cfg, "pool": {**pcfg, **extra}}) for extra in
              ({}, {"dataset_weights": {"RTS-GMLC": 100}}, {"dataset_weights": {"RTS-GMLC": 10}})]
     assert len({cluster.plan_hash(p) for p in plans}) == 3
     assert {t["weight"] for k, t in plans[1].items() if k.startswith("RTS-GMLC/")} == {100}
-    assert {t["weight"] for k, t in plans[1].items() if k.startswith("NREL-118/")} == {1.0}
     assert all("weight" not in t for t in plans[0].values())
 
 
 def test_node_file_start_fraction_is_rejected():
-    _, cfg = cluster._load_config("experiment")
+    _, cfg = cluster._load_config("RTS-GMLC")
     markov = {k: v for k, v in cfg["markov"].items() if k != "node_file_start"}
     with pytest.raises(ValueError, match="node_file_start_fraction was replaced"):
         cluster.build_plan({**cfg, "markov": {**markov, "node_file_start_fraction": 0.5}})
 
 
 def test_shared_preprocessing_serializes_the_prepares_of_a_dataset():
-    _, cfg = cluster._load_config("experiment")
+    _, cfg = cluster._load_config("RTS-GMLC")
     plan = cluster.build_plan(cfg)
     assert all(not t["deps"] for k, t in plan.items() if k.endswith("/prepare"))  # own stretchDemand folders: parallel
     shared = cluster.build_plan({**cfg, "markov": {**cfg["markov"], "args": [*cfg["markov"]["args"], "--limitK", "k0001-k4392"]}})
@@ -54,7 +55,7 @@ def test_shared_preprocessing_serializes_the_prepares_of_a_dataset():
 def test_submit_workers_dry_run_creates_nothing(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(cluster, "RUNS_DIR", tmp_path / "runs")
     monkeypatch.setenv("MK_MAIL_USER", "someone@example.org")
-    monkeypatch.setattr("sys.argv", ["cluster.py", "submit-workers", "experiment", "--dry-run"])
+    monkeypatch.setattr("sys.argv", ["cluster.py", "submit-workers", "RTS-GMLC", "--dry-run"])
     cluster.main()
     out = capsys.readouterr().out
     for expected in ("#SBATCH --exclusive", "#SBATCH --mem=0", "#SBATCH --mail-type=BEGIN,END,FAIL", "--chain-after-hours 24",
@@ -115,7 +116,7 @@ def test_work_estimate_uses_measurements(mk, capsys):
 
 
 def test_pool_toml_settings_are_complete():
-    with open(cluster.HERE / "experiments" / "experiment.toml", "rb") as f:
+    with open(cluster.HERE / "experiments" / "RTS-GMLC.toml", "rb") as f:
         cfg = tomllib.load(f)
     settings = cluster._pool_settings(cfg)
     assert settings["cores"] == 192 and settings["chain_hours"] < 72 and settings["workers"] == 3

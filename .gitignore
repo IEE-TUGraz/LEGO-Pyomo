@@ -36,3 +36,6 @@ research/MK/runs/
 
 # Operating system files
 .DS_Store
+
+# Local copies of MK result files and their evaluations
+prelimResults/
