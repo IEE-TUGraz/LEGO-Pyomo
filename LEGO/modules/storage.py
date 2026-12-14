@@ -17,6 +17,15 @@ def add_element_definitions_and_bounds(model: pyo.ConcreteModel, cs: CaseStudy) 
     second_stage_variables = []
 
     # Sets
+
+    #TODO: Add sets for new storage formulation
+    n_rp = sorted({(f"n{(int(p[1:]) - 1) // 24 + 1:0>4}", rp) for p, rp in {(p, rp) for p, rp, _ in model.hindex}})
+    model.n = pyo.Set(doc='Chronological periods for LDES', initialize=sorted({n for (n, _) in n_rp}))
+    model.n_rp = pyo.Set(doc="Mapping from n to rp", within=model.n * model.rp, initialize=n_rp)
+    model.n_rp_dict = {n: rp for (n, rp) in model.n_rp}
+    #------
+
+    #TODO: Keep existing sets for storage formulation
     storageUnits = cs.dPower_Storage.index.tolist()
     model.storageUnits = pyo.Set(doc='Storage units', initialize=storageUnits)
     LEGO.addToSet(model, "g", storageUnits)
@@ -48,6 +57,10 @@ def add_element_definitions_and_bounds(model: pyo.ConcreteModel, cs: CaseStudy) 
     model.pDisEffic = pyo.Param(model.storageUnits, initialize=cs.dPower_Storage['DisEffic'], doc='Discharge efficiency of storage unit g [%, 0-1]')
     model.pChEffic = pyo.Param(model.storageUnits, initialize=cs.dPower_Storage['ChEffic'], doc='Charge efficiency of storage unit g [%, 0-1]')
 
+    #TODO: Add new parameters for storage formulation
+    model.pSelfDis = pyo.Param(model.storageUnits, initialize=cs.dPower_Storage['SelfDischarge'], doc='Self discharge of storage unit [%, 0-1]')
+    #--------
+
     dInflows = []
     for g in model.hydroStorageUnits:
         if cs.dPower_Inflows is not None and g in cs.dPower_Inflows.index.get_level_values("g"):
@@ -77,14 +90,32 @@ def add_element_definitions_and_bounds(model: pyo.ConcreteModel, cs: CaseStudy) 
     model.vConsump = pyo.Var(model.rp, model.k, model.storageUnits, doc='Charging of storage unit g [power]', bounds=lambda model, rp, k, g: (0, model.pMaxCons[g] * (model.pExisUnits[g] + (model.pMaxInvest[g] * model.pEnabInv[g]))))
     second_stage_variables += [model.vConsump]
 
-    model.vStIntraRes = pyo.Var(model.rp, model.k, model.intraStorageUnits, doc='Intra-reserve of storage unit g [energy]', bounds=lambda m, rp, k, g: (m.pMinReserve[g] * m.pExisUnits[g], m.pMaxReserve[g] * (m.pExisUnits[g] + (m.pMaxInvest[g] * m.pEnabInv[g]))))
+    #TODO: Rename
+    model.vStorageIntra = pyo.Var(model.rp, model.k, model.intraStorageUnits, doc='Intra-reserve of storage unit g [energy]', bounds=lambda m, rp, k, g: (m.pMinReserve[g] * m.pExisUnits[g], m.pMaxReserve[g] * (m.pExisUnits[g] + (m.pMaxInvest[g] * m.pEnabInv[g]))))
     second_stage_variables += [model.vStIntraRes]
 
-    model.vStInterRes = pyo.Var(model.movingWindowP, model.interStorageUnits, doc='Inter-reserve of storage unit g [energy]', bounds=lambda m, p, g: (m.pMinReserve[g] * m.pExisUnits[g], m.pMaxReserve[g] * (m.pExisUnits[g] + (m.pMaxInvest[g] * m.pEnabInv[g]))))
+    #TODO: Rename and check indexing (here p)
+    model.vStorageInter = pyo.Var(model.movingWindowP, model.interStorageUnits, doc='Inter-reserve of storage unit g [energy]', bounds=lambda m, p, g: (m.pMinReserve[g] * m.pExisUnits[g], m.pMaxReserve[g] * (m.pExisUnits[g] + (m.pMaxInvest[g] * m.pEnabInv[g]))))
     second_stage_variables += [model.vStInterRes]
 
     model.vStorageSpillage = pyo.Var(model.rp, model.k, model.hydroStorageUnits, doc='Spillage of hydro storage unit [power]', bounds=lambda m, rp, k, s: (0, (m.pMaxReserve[s] * (m.pExisUnits[s] + (m.pMaxInvest[s] * m.pEnabInv[s]))) + m.pStorageInflows[rp, k, s]))
     second_stage_variables += [model.vStorageSpillage]
+
+    #TODO: Add new variables for storage formulation
+    model.vStorageInter = pyo.Var(model.n, model.interStorageUnits, doc="Inter-period inventory of storage unit g [energy]", domain=pyo.NonNegativeReals)
+    second_stage_variables += [model.vInter]
+
+    model.vStorageDeltaIntra = pyo.Var(model.rp, model.k, model.interStorageUnits, doc="Intra-period inventory change of storage unit g [energy]")
+    second_stage_variables += [model.vDeltaIntra]
+
+    model.vStorageUpperEnv = pyo.Var(model.rp, model.interStorageUnits, doc="Intra-period inventory upper envelope [energy]", domain=pyo.NonNegativeReals)
+    second_stage_variables += [model.vUpperEnv]
+
+    model.vStorageLowerEnv = pyo.Var(model.rp, model.interStorageUnits, doc="Intra-period inventory lower envelope [energy]", domain=pyo.NonNegativeReals)
+    second_stage_variables += [model.vLowerEnv]
+    #----------------
+
+
 
     # NOTE: Return both first and second stage variables as a safety measure - only the first_stage_variables will actually be returned (rest will be removed by the decorator)
     return first_stage_variables, second_stage_variables
@@ -173,6 +204,52 @@ def add_constraints(model: pyo.ConcreteModel, cs: CaseStudy):
                         + (0 if storage_unit not in model.hydroStorageUnits else sum(model.vStorageSpillage[rp, k, storage_unit] * model.pWeight_k[k] * hindex_count.loc[rp, k] for rp, k in hindex_count.index)))
 
         model.eStInterRes = pyo.Constraint(model.movingWindowP, model.longDurationEnergyStorageUnits, doc='Inter-day reserve constraint for storage units', rule=eStInterRes_rule)
+
+
+
+    #TODO: Add new constraints for storage formulation
+        # New storage formulation
+        dur_rp = sum(pyo.value(model.pWeight_k[k]) for k in model.k)  # time steps k per rp,
+
+        def eInter_rule(m, n, g):
+            return (m.vInter[n, g]
+                    ==
+                    + ((1 - m.pSelfDis[g]) ** dur_rp) * m.vInter[m.n.prevw(n), g]
+                    + m.vDeltaIntra[m.n_rp_dict[n], m.k.last(), g])
+
+        model.eInter = pyo.Constraint(model.n, model.interStorageUnits, doc='Inter-period SOC constraint', rule=eInter_rule)
+
+        def eDeltaIntra_rule(m, rp, k, g):
+            if m.k.ord(k) == 1:
+                return (m.vDeltaIntra[rp, k, g]
+                        ==
+                        + m.vConsump[rp, k, g] * m.pWeight_k[k] * m.pChEffic[g]
+                        - m.vGenP[rp, k, g] * m.pWeight_k[k] / m.pDisEffic[g])
+            else:
+                return (m.vDeltaIntra[rp, k, g]
+                        ==
+                        + ((1 - m.pSelfDis[g]) ** m.pWeight_k[k]) * m.vDeltaIntra[rp, m.k.prev(k), g]
+                        + m.vConsump[rp, k, g] * m.pWeight_k[k] * m.pChEffic[g]
+                        - m.vGenP[rp, k, g] * m.pWeight_k[k] / m.pDisEffic[g])
+
+        model.eDeltaIntra = pyo.Constraint(model.rp, model.k, model.interStorageUnits, doc='Intra-period SOC change', rule=eDeltaIntra_rule)
+
+        model.eInterUpperEnv_expr = pyo.Expression(model.n, model.interStorageUnits, doc='Intra-period upper envelope', rule=lambda m, n, g: m.vInter[m.n.prevw(n), g] - m.vUpperEnv[m.n_rp_dict[n], g])
+        model.eInterUpperEnv = pyo.Constraint(model.n, model.interStorageUnits, doc='Intra-period upper envelope', rule=lambda m, n, g: m.eInterUpperEnv_expr[n, g] <= 0)
+
+        model.eInterLowerEnv_expr = pyo.Expression(model.n, model.interStorageUnits, doc='Intra-period lower envelope', rule=lambda m, n, g: m.vInter[m.n.prevw(n), g] - m.vLowerEnv[m.n_rp_dict[n], g])
+        model.eInterLowerEnv = pyo.Constraint(model.n, model.interStorageUnits, doc='Intra-period lower envelope', rule=lambda m, n, g: m.eInterLowerEnv_expr[n, g] >= 0)
+
+        model.eInterMax_expr = pyo.Expression(model.rp, model.k, model.interStorageUnits, doc='Max SOC constraint', rule=lambda m, rp, k, g: (1 - m.pSelfDis[g]) ** (m.pWeight_k[k] * m.k.ord(k)) * m.vUpperEnv[rp, g] + m.vDeltaIntra[rp, k, g] - m.pMaxReserve[g] * (m.pExisUnits[g] + m.vGenInvest[g]))
+        model.eInterMax = pyo.Constraint(model.rp, model.k, model.interStorageUnits, doc='Max SOC constraint', rule=lambda m, rp, k, g: m.eInterMax_expr[rp, k, g] <= 0)
+
+        model.eInterMin_expr = pyo.Expression(model.rp, model.k, model.interStorageUnits, doc='Min SOC constraint', rule=lambda m, rp, k, g: (1 - m.pSelfDis[g]) ** (m.pWeight_k[k] * m.k.ord(k)) * m.vLowerEnv[rp, g] + m.vDeltaIntra[rp, k, g] - m.pMinReserve[g] * (m.pExisUnits[g] + m.vGenInvest[g]))
+        model.eInterMin = pyo.Constraint(model.rp, model.k, model.interStorageUnits, doc='Min SOC constraint', rule=lambda m, rp, k, g: m.eInterMin_expr[rp, k, g] >= 0)
+    #------
+
+
+
+
 
     # Add vConsump to eDC_BalanceP (vGenP is already there, since it gets added for all generators)
     for rp in model.rp:
