@@ -76,7 +76,7 @@ Handles batteries, pumped hydro, and long-duration energy storage (LDES).
 
 **Key sets**: `storageUnits`, `intraStorageUnits`, `interStorageUnits` (LDES for multi-period), `hydroStorageUnits`
 
-**Second-stage variables**: `vConsump[rp,k,g]` (charging), `vStIntraRes[rp,k,g]` (energy level within period), `vStInterRes[p,g]` (energy level across periods for LDES), `vStorageSpillage[rp,k,g]` (hydro spillage)
+**Second-stage variables**: `vConsump[rp,k,g]` (charging), `vStorageIntra[rp,k,g]` (energy level within period), `vStorageInter[p,g]` (energy level across periods for LDES), `vStorageSpillage[rp,k,g]` (hydro spillage)
 
 **Constraints**: Intra-period energy balance (charge/discharge/inflows/spillage), inter-period balance for LDES, optional charge/discharge exclusion (`pEnableChDisPower`)
 

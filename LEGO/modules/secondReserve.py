@@ -91,11 +91,11 @@ def add_constraints(model: pyo.ConcreteModel, cs: CaseStudy):
         for rp in model.rp:
             for k in model.k:
                 for s in model.storageUnits:
-                    model.eStMaxProd_expr[rp, k, s] += model.v2ndResUP[rp, k, s]
-                    model.eStMaxCons_expr[rp, k, s] -= model.v2ndResDW[rp, k, s]
+                    model.eStorageMaxProd_expr[rp, k, s] += model.v2ndResUP[rp, k, s]
+                    model.eStorageMaxCons_expr[rp, k, s] -= model.v2ndResDW[rp, k, s]
                 for s in model.intraStorageUnits:
-                    model.eStMaxIntraRes_expr[rp, k, s] += model.v2ndResDW[rp, k, s] + model.v2ndResDW[rp, model.k.prevw(k), s] * model.pWeight_k[k]
-                    model.eStMinIntraRes_expr[rp, k, s] -= model.v2ndResUP[rp, k, s] + model.v2ndResUP[rp, model.k.prevw(k), s] * model.pWeight_k[k]
+                    model.eStorageMaxIntraRes_expr[rp, k, s] += model.v2ndResDW[rp, k, s] + model.v2ndResDW[rp, model.k.prevw(k), s] * model.pWeight_k[k]
+                    model.eStorageMinIntraRes_expr[rp, k, s] -= model.v2ndResUP[rp, k, s] + model.v2ndResUP[rp, model.k.prevw(k), s] * model.pWeight_k[k]
 
     # OBJECTIVE FUNCTION ADJUSTMENT(S)
     first_stage_objective = 0.0
