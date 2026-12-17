@@ -4,6 +4,7 @@ import os
 import time
 
 import pyomo.environ as pyo
+from InOutModule.CaseStudyReport import write_case_report
 from pyomo.core import NameLabeler
 from pyomo.util.infeasible import log_infeasible_constraints
 from rich_argparse import RichHelpFormatter
@@ -13,6 +14,7 @@ from InOutModule.CaseStudy import CaseStudy
 from InOutModule.ExcelWriter import ExcelWriter
 from InOutModule.printer import Printer
 from LEGO.LEGO import LEGO, ModelType
+from LEGO.modules import demandSideManagement
 
 LOGFILE = "LEGO.log"
 
@@ -32,7 +34,7 @@ def directory_path(string):
         raise argparse.ArgumentTypeError(f"Directory path not valid: '{string}'")
 
 
-def main(case_study_directory, model_type, number_of_rps, length_of_rps, k_start, k_end, save_constraints_to_sqlite):
+def main(case_study_directory, model_type, number_of_rps, length_of_rps, k_start, k_end, save_constraints_to_sqlite, report_path="case_report.xlsx"):
     # Load case study
     printer.information(f"Loading case study from '{case_study_directory}'")
     start_time = time.time()
@@ -84,7 +86,18 @@ def main(case_study_directory, model_type, number_of_rps, length_of_rps, k_start
 
     SQLiteWriter.model_to_sqlite(model, "model.sqlite", save_constraints=save_constraints_to_sqlite)
     ExcelWriter.model_to_excel(model, "model.xlsx")
+    demandSideManagement.add_demand_shift_diagrams_to_excel(model, "model.xlsx")
     model.write("model.mps", io_options={'labeler': NameLabeler()})
+    report_file = write_case_report(
+        model=model,
+        case_study=cs,
+        timings=lego.timings,
+        objective_value=objective_value,
+        termination_condition=results.solver.termination_condition,
+        output_path=report_path,
+    )
+    demandSideManagement.add_demand_shift_diagrams_to_excel(model, report_file)
+    printer.success(f"Case report saved to '{report_file}'")
 
 
 if __name__ == "__main__":
@@ -95,6 +108,7 @@ if __name__ == "__main__":
     parser.add_argument("--lengthOfRPs", type=int, default=24, help="Hours per representative period (e.g., 24, 48)")
     parser.add_argument("--limitK", type=str, help="Limit the ks, format: 'k0025-k0048'", nargs="?", default=None)
     parser.add_argument("--saveConstraintsToSQLite", action="store_true", help="Should all constraints be solved to the .sqlite file as well?")
+    parser.add_argument("--report", default="case_report.xlsx", help="Path for the case summary Excel workbook (default: case_report.xlsx)")
     args = parser.parse_args()
 
     if args.limitK is not None:
@@ -102,5 +116,5 @@ if __name__ == "__main__":
     else:
         k_start = None
         k_end = None
-
-    main(args.caseStudyDirectory, args.modelType, args.numberOfRPs, args.lengthOfRPs, k_start, k_end, args.saveConstraintsToSQLite)
+    
+    main(args.caseStudyDirectory, args.modelType, args.numberOfRPs, args.lengthOfRPs, k_start, k_end, args.saveConstraintsToSQLite, args.report)

@@ -1,6 +1,7 @@
 import copy
 import enum
 import os
+import sys
 import time
 import typing
 
@@ -13,7 +14,7 @@ from pyomo.opt import SolutionStatus, SolverResults, SolverStatus
 from InOutModule.CaseStudy import CaseStudy
 from InOutModule.printer import Printer
 from LEGO.LEGOUtilities import reset_execution_safety_dict
-from LEGO.modules import storage, power, secondReserve, importExport, softLineLoadLimits, thermalGen, vres
+from LEGO.modules import storage, power, secondReserve, importExport, softLineLoadLimits, thermalGen, vres, dsm, demandSideManagement
 
 printer = Printer.getInstance()
 
@@ -40,9 +41,37 @@ class LEGO:
         self.solver_name = None
         self._extensive_form = None  # Used for the ExtensiveForm model type, not used in other model types
 
-    def build_model(self, already_existing_ok: bool = False, model_type: ModelType = ModelType.DETERMINISTIC, solver_name: str = None) -> (pyo.Model, float):
+    def build_model(
+        self,
+        already_existing_ok: bool = False,
+        model_type: ModelType = ModelType.DETERMINISTIC,
+        solver_name: str = None,
+        enable_dsm: typing.Optional[bool] = None,
+    ) -> (pyo.Model, float):
         if not already_existing_ok and self.model is not None:
             raise RuntimeError("Model already exists, please set already_existing_ok to True if that's intentional")
+
+        if enable_dsm is None:
+            enable_dsm = bool(self.cs.dPower_Parameters.get("pEnableDSM", True))
+            if sys.stdin.isatty():
+                default_choice = "Y" if enable_dsm else "N"
+                while True:
+                    choice = input(
+                        f"Enable demand-side management (DSM)? [y/n, default {default_choice}]: "
+                    ).strip().lower()
+                    if not choice:
+                        break
+                    if choice in ("y", "yes"):
+                        enable_dsm = True
+                        break
+                    if choice in ("n", "no"):
+                        enable_dsm = False
+                        break
+                    print("Please enter y or n.")
+        self.cs.dPower_Parameters["pEnableDSM"] = enable_dsm
+        printer.information(
+            f"Demand-side management (DSM) {'enabled' if enable_dsm else 'disabled'}"
+        )
 
         start_time = time.time()
         match model_type:
@@ -314,6 +343,118 @@ class LEGO:
         self.timings["model_solving"] = stop_time - start_time
         self.results = results
 
+        if hasattr(self.model, "vDemandAnticipatedShift"):
+            eps = 1e-6
+            print("Nonzero anticipated demand shifts:")
+            for rp, source, destination in self.model.A:
+                for i in self.model.i:
+                    value = pyo.value(
+                        self.model.vDemandAnticipatedShift[rp, source, destination, i]
+                    )
+                    if value > eps:
+                        print(
+                            f"  rp={rp}, {source} -> {destination}, i={i}: {value:.6f}"
+                        )
+
+            print("Nonzero delayed demand shifts:")
+            for rp, source, destination in self.model.D:
+                for i in self.model.i:
+                    value = pyo.value(
+                        self.model.vDemandDelayedShift[rp, source, destination, i]
+                    )
+                    if value > eps:
+                        print(
+                            f"  rp={rp}, {source} -> {destination}, i={i}: {value:.6f}"
+                        )
+
+            print(
+                "Demand-shift totals (GW; per-rp totals use timestep weights, "
+                "whole-case totals also use representative-period weights):"
+            )
+            case_anticipated = 0.0
+            case_delayed = 0.0
+            case_total_demand = 0.0
+            case_non_deferrable_demand = 0.0
+            for rp in self.model.rp:
+                anticipated = sum(
+                    pyo.value(
+                        self.model.vDemandAnticipatedShift[
+                            rp_pair, source, destination, i
+                        ]
+                    )
+                    * pyo.value(self.model.pWeight_k[destination])
+                    for rp_pair, source, destination in self.model.A
+                    if rp_pair == rp
+                    for i in self.model.i
+                )
+                delayed = sum(
+                    pyo.value(
+                        self.model.vDemandDelayedShift[
+                            rp_pair, source, destination, i
+                        ]
+                    )
+                    * pyo.value(self.model.pWeight_k[destination])
+                    for rp_pair, source, destination in self.model.D
+                    if rp_pair == rp
+                    for i in self.model.i
+                )
+                total_demand = sum(
+                    pyo.value(self.model.pDemandP[rp, k, i])
+                    * pyo.value(self.model.pWeight_k[k])
+                    for k in self.model.k
+                    for i in self.model.i
+                )
+                non_deferrable_demand = sum(
+                    pyo.value(self.model.pDemandND[rp, k, i])
+                    * pyo.value(self.model.pWeight_k[k])
+                    for k in self.model.k
+                    for i in self.model.i
+                )
+                rp_weight = pyo.value(self.model.pWeight_rp[rp])
+                case_anticipated += anticipated * rp_weight
+                case_delayed += delayed * rp_weight
+                case_total_demand += total_demand * rp_weight
+                case_non_deferrable_demand += non_deferrable_demand * rp_weight
+                print(
+                    f"  rp={rp}: anticipated={anticipated:.6f}, "
+                    f"delayed={delayed:.6f}, "
+                    f"total_demand={total_demand:.6f}, "
+                    f"non_deferrable_demand={non_deferrable_demand:.6f}"
+                )
+            print(
+                f"  TotCase: anticipated={case_anticipated:.6f}, "
+                f"delayed={case_delayed:.6f}, "
+                f"total_demand={case_total_demand:.6f}, "
+                f"non_deferrable_demand={case_non_deferrable_demand:.6f}"
+            )
+
+            # print("Post-solve demand decomposition:")
+            # for rp in self.model.rp:
+            #     for k in self.model.k:
+            #         for i in self.model.i:
+            #             print(
+            #                 f"  rp={rp}, k={k}, i={i}: "
+            #                 f"D={pyo.value(self.model.pDemandP[rp, k, i]):.3f}, "
+            #                 f"ND={pyo.value(self.model.pDemandND[rp, k, i]):.3f}, "
+            #                 f"F={pyo.value(self.model.pFlexibleDemand[rp, k, i]):.3f}, "
+            #                 f"A_in={pyo.value(self.model.vDemandAnticipated[rp, k, i]):.5f}, "
+            #                 f"D_out={pyo.value(self.model.vDemandDelayed[rp, k, i]):.5f}, "
+            #                 f"N={pyo.value(self.model.vDemand[rp, k, i]):.3f}, "
+            #                 f"deferral={pyo.value(self.model.vDemandDeferral[rp, k, i]):.3f}, "
+            #                 f"bA={pyo.value(self.model.bAnticipate[rp, k, i]):.2f}, "
+            #                 f"bD={pyo.value(self.model.bDelay[rp, k, i]):.2f}"
+            #             )
+
+            plot_mode = 1 if len(self.model.i) == 1 else 2
+            plot_mode_name = "single-node combined" if plot_mode == 1 else "network per-bus"
+            print(f"Using {plot_mode_name} demand-shift plots (mode {plot_mode}).")
+
+            plot_paths = demandSideManagement.plot_demand_shifts(
+                self.model, plot_mode=int(plot_mode)
+            )
+            for plot_path in plot_paths:
+                print(f"Demand-shift plot saved to: {plot_path}")
+
         eps = 1e-5
         try:
             total_PNS = sum(pyo.value(self.model.vPNS[rp, k, i]) for rp in self.model.rp for k in self.model.k for i in self.model.i)
@@ -438,6 +579,10 @@ def _build_model(cs: CaseStudy) -> pyo.ConcreteModel:
     if cs.dPower_Parameters["pEnableSoftLineLoadLimits"]:
         model.first_stage_varlist += softLineLoadLimits.add_element_definitions_and_bounds(model, cs)
 
+    # Enable/Disable (TRUE/FALSE) demand side management (DSM) based on case study parameters
+    if cs.dPower_Parameters.get("pEnableDSM", True):
+        model.first_stage_varlist += demandSideManagement.add_element_definitions_and_bounds(model, cs)
+
     # Helper Sets for zone of interest
     model.zoi_i = pyo.Set(doc="Buses in zone of interest", initialize=cs.dPower_BusInfo.loc[cs.dPower_BusInfo["zoi"] == 1].index.tolist(), within=model.i)
 
@@ -457,6 +602,10 @@ def _build_model(cs: CaseStudy) -> pyo.ConcreteModel:
         model.first_stage_objective += importExport.add_constraints(model, cs)
     if cs.dPower_Parameters["pEnableSoftLineLoadLimits"]:
         model.first_stage_objective += softLineLoadLimits.add_constraints(model, cs)
+
+    # Enable/Disable (TRUE/FALSE) demand side management (DSM) based on case study parameters
+    if cs.dPower_Parameters.get("pEnableDSM", True):
+        model.first_stage_objective += demandSideManagement.add_constraints(model, cs)
 
     if cs.dGlobal_Parameters["pEnableRMIP"]:
         TransformationFactory('core.relax_integer_vars').apply_to(model)  # Relaxes all integer variables to continuous variables
