@@ -29,7 +29,7 @@ def directory_path(string):
         raise argparse.ArgumentTypeError(f"Directory path not valid: '{string}'")
 
 
-def main(case_study_directory, model_type):
+def main(case_study_directory, model_type, save_constraints_to_sqlite):
     # Load case study
     printer.information(f"Loading case study from '{case_study_directory}'")
     start_time = time.time()
@@ -71,7 +71,7 @@ def main(case_study_directory, model_type):
         case _:
             printer.warning(f"Solver terminated with condition: {results.solver.termination_condition}")
 
-    SQLiteWriter.model_to_sqlite(model, "model.sqlite")
+    SQLiteWriter.model_to_sqlite(model, "model.sqlite", save_constraints=save_constraints_to_sqlite)
     ExcelWriter.model_to_excel(model, "model.xlsx")
     model.write("model.mps", io_options={'labeler': NameLabeler()})
 
@@ -80,6 +80,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Starts LEGO for given case study", formatter_class=RichHelpFormatter)
     parser.add_argument("caseStudyDirectory", type=directory_path, help="Path to folder containing data for LEGO model")
     parser.add_argument("modelType", default=ModelType.DETERMINISTIC, type=lambda s: ModelType[s], choices=list(ModelType), nargs="?", help="ModelType of first model")
+    parser.add_argument("--saveConstraintsToSQLite", action="store_true", help="Should all constraints be solved to the .sqlite file as well?")
     args = parser.parse_args()
 
-    main(args.caseStudyDirectory, args.modelType)
+    main(args.caseStudyDirectory, args.modelType, args.saveConstraintsToSQLite)
