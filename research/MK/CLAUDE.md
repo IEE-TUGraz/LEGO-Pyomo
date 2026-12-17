@@ -20,6 +20,8 @@ replicating the paper: [`paper/README.md`](paper/README.md).
   `_apply_solver_options` (re-stamped on copied models). **A new data modification / run parameter** goes into
   `_apply_case_modifications` and `_build_run_params` (both fed by one `modifications` dict, also in
   `execute_original_truth`), and ask whether it belongs into `EvaluateMarkov.SUB_CASE_KEYS`.
+- `_apply_case_modifications` always sets `pLDESFormulation = "MovingWindow"` (the `CaseStudy` default is `RP-env`), so
+  results stay comparable with the paper; neither the file identifier nor `run_parameters` record it.
 - Resource options (`--node-file-start/-dir`, `--threads`) are deliberately not in the file identifier, not in
   `_SIBLING_COMPARE_KEYS` and not in the evaluation grouping. `_node_file_dir_with_pid` always appends the pid.
 - **Preprocessing order** (each step writes a subfolder that the next builds on): `--filter-zone` -> `--limitK` ->
@@ -50,7 +52,9 @@ replicating the paper: [`paper/README.md`](paper/README.md).
 - Regret is computed once (`attach_regret`) before filtering; pairing key = `(tm_key, subcase_key)`. `SUB_CASE_KEYS`
   defines a sub-case; `shift_tm` is stored as str, `perturb_tm` as float (`_tm_value` normalizes).
 - The chronological comparisons (`attach_chronology`) are a separate pass because they read the large variable tables;
-  `storage_boundary_check` mirrors the `eStIntraRes` balance of `storage.py`.
+  `storage_boundary_check` mirrors the `eStorageIntra` balance of `storage.py`.
+- Storage levels are read via `storage_level_table(conn)`: `vStorageIntra`, or `vStIntraRes` in result files from before
+  the rename (a run and its reference may use different names).
 
 ## `paper/evaluate_paper.py`
 

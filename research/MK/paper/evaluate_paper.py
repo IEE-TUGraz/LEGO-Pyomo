@@ -310,9 +310,9 @@ def extract_rp_data(path):
 
 
 def extract_storage_levels(path):
-    """Per chronological boundary d-1 -> d (d >= 1) and intra-day storage unit with capacity > 0 (vStIntraRes; RP solution
+    """Per chronological boundary d-1 -> d (d >= 1) and intra-day storage unit with capacity > 0 (em.storage_level_table; RP solution
     laid out along hindex):
-      L_prev = vStIntraRes(rp(d-1), k_K), L_next = vStIntraRes(rp(d), k_1) (after hour 1), dL = L_next - L_prev
+      L_prev = level(rp(d-1), k_K), L_next = level(rp(d), k_1) (after hour 1), dL = L_next - L_prev
       max_down = pMaxProd n w / pDisEffic, max_up = pMaxCons n w pChEffic (n = pExisUnits + vGenInvest, w = pWeight_k(k_1))
       hydro units (storage balance has inflow - spillage, unweighted): dL is taken net of pStorageInflows(rp(d), k_1), and
       the downward window is widened by the spillage bound (pMaxReserve (pExisUnits + pMaxInvest pEnabInv) + inflow)
@@ -321,7 +321,7 @@ def extract_storage_levels(path):
     with closing(em._connect_ro(path)) as conn:
         units = _table(conn, "intraStorageUnits")
         units = units.iloc[:, -1].tolist() if units is not None and len(units) else []
-        level = _table(conn, "vStIntraRes", ["rp", "k", "u"])
+        level = _table(conn, em.storage_level_table(conn), ["rp", "k", "u"])
         if not units or level is None or level.empty:
             return {"units": [], "pairs": pd.DataFrame(), "source": os.path.basename(path)}
         h, nk = _hindex(conn)

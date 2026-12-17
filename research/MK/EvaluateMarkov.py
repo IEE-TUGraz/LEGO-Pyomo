@@ -387,6 +387,12 @@ def _index_frame(conn, table: str, names: list[str]) -> pd.DataFrame | None:
     return df.rename(columns=dict(zip(index_cols, names)))
 
 
+def storage_level_table(conn) -> str:
+    """Name of the table with the intra-period storage levels: vStorageIntra, or vStIntraRes in older result files."""
+    exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'vStorageIntra'").fetchone()
+    return 'vStorageIntra' if exists else 'vStIntraRes'
+
+
 def _hindex(conn) -> pd.DataFrame | None:
     """Chronology (p, rp, k) of a result file, sorted by p."""
     hindex = _index_frame(conn, 'hindex', ['p', 'rp', 'k'])
@@ -439,10 +445,10 @@ def _storage_capacity(conn) -> pd.Series:
 def storage_boundary_check(conn, hindex: pd.DataFrame, day_rps: list[str]) -> dict:
     """Storage counterpart of Markov.check_chronological_feasibility, for RP models: at every chronological boundary
     (period d-1 -> d) the storage level the first timestep of RP(d) starts from (recovered from its energy balance
-    eStIntraRes: L[k1] + discharge * w / effDis - charge * w * effCh - inflow + spillage) is compared with the level
+    eStorageIntra: L[k1] + discharge * w / effDis - charge * w * effCh - inflow + spillage) is compared with the level
     RP(d-1) actually ends with. Cyclic implicitly starts from its own end level, Markov from the expected end level of
     its predecessors, NoEnf from a free level. Deviations in % of the unit's energy capacity, per (boundary, unit)."""
-    level = _index_frame(conn, 'vStIntraRes', ['rp', 'k', 'u'])
+    level = _index_frame(conn, storage_level_table(conn), ['rp', 'k', 'u'])
     if level is None or len(set(day_rps)) < 2:
         return {}
     ks = sorted(hindex['k'].unique())
@@ -490,8 +496,9 @@ def chronological_deviation(conn, hindex: pd.DataFrame, ref_conn) -> dict:
         df = _index_frame(c, table, ['rp', 'k', 'u'])
         return h.merge(df, on=['rp', 'k'])[['p', 'u', 'values']] if df is not None else None
 
-    for table, key in [('vGenP', 'dispatch'), ('vStIntraRes', 'storage')]:
-        run, ref = chronological(conn, hindex, table), chronological(ref_conn, ref_hindex, table)
+    for table, ref_table, key in [('vGenP', 'vGenP', 'dispatch'),
+                                  (storage_level_table(conn), storage_level_table(ref_conn), 'storage')]:
+        run, ref = chronological(conn, hindex, table), chronological(ref_conn, ref_hindex, ref_table)
         if run is None or ref is None:
             continue
         both = run.merge(ref, on=['p', 'u'], suffixes=('', '_ref'))

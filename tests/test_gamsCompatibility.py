@@ -33,12 +33,16 @@ def test_comparisonExampleAgainstGAMS(tmp_path):
     ew = ExcelWriter()
     ew.write_caseStudy(cs, tmp_folder)
 
+    # GAMS version only has the moving window formulation for long-duration storage
+    cs_pyomo = CaseStudy(tmp_folder, do_not_merge_single_node_buses=True)
+    cs_pyomo.dPower_Parameters["pLDESFormulation"] = "MovingWindow"
+
     # Note: Storage is slightly different in GAMS version, so skip related variables/constraints
     mps_equal = compareModels(ModelTypeForComparison.DETERMINISTIC, tmp_folder, True,
                               ModelTypeForComparison.GAMS, tmp_folder, True,
-                              coefficients_skip_model1=["vCurtailment", "vStorageSpillage", "vStIntraRes", "vStInterRes"], constraint_skip_model1=["eStInterRes", "eStMaxInterRes"],
+                              coefficients_skip_model1=["vCurtailment", "vStorageSpillage", "vStorageIntra", "vStorageInter"], constraint_skip_model1=["eStorageInterRes", "eStorageMaxInterRes"],
                               coefficients_skip_model2=["vStIntraRes", "vStInterRes"], constraint_skip_model2=["eStInterRes", "eStMaxInterRes"],
-                              tmp_folder_path=tmp_path, print_additional_information=True)
+                              cs1=cs_pyomo, tmp_folder_path=tmp_path, print_additional_information=True)
 
     assert mps_equal
 
@@ -84,10 +88,14 @@ def test_comparisonExampleSOCPAgainstGAMS(tmp_path):
     ew = ExcelWriter()
     ew.write_caseStudy(cs, tmp_path_originalData)
 
+    # GAMS version only has the moving window formulation for long-duration storage
+    cs_pyomo = CaseStudy(tmp_path_originalData, do_not_merge_single_node_buses=True)
+    cs_pyomo.dPower_Parameters["pLDESFormulation"] = "MovingWindow"
+
     mps_equal = compareModels(ModelTypeForComparison.DETERMINISTIC, tmp_path_originalData, False,
                               ModelTypeForComparison.GAMS, tmp_path_originalData, False,
-                              coefficients_skip_model1=["vCurtailment", "vStorageSpillage", "vStIntraRes", "vStInterRes"], constraint_skip_model1=["eStInterRes", "eStMaxInterRes"],
+                              coefficients_skip_model1=["vCurtailment", "vStorageSpillage", "vStorageIntra", "vStorageInter"], constraint_skip_model1=["eStorageInterRes", "eStorageMaxInterRes"],
                               coefficients_skip_model2=["vStIntraRes", "vStInterRes"], constraint_skip_model2=["eStInterRes", "eStMaxInterRes"],
-                              tmp_folder_path=tmp_path, print_additional_information=True)
+                              cs1=cs_pyomo, tmp_folder_path=tmp_path, print_additional_information=True)
 
     assert mps_equal

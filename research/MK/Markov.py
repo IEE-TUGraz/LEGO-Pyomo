@@ -815,7 +815,11 @@ def _apply_case_modifications(case_studies: typing.List[CaseStudy], rmip: bool =
                               thermal_invest_only: bool = False) -> typing.List[str]:
     """Apply solver options and data modifications in place to all given case studies (the RP case study and, with
     --original-reference, the original one - so both see identical settings). node_file_dir must already contain
-    the per-PID subfolder. Returns the identifier parts for the sqlite filenames (Gurobi resource options excluded)."""
+    the per-PID subfolder. Returns the identifier parts for the sqlite filenames (Gurobi resource options excluded).
+    Always sets the moving window formulation for long-duration storage, regardless of the data folder."""
+    for case_study in case_studies:
+        case_study.dPower_Parameters["pLDESFormulation"] = "MovingWindow"
+
     identifier_parts = []
     if rmip:
         printer.information("Setting up case study as rMIP (relaxing all integer variables)")
