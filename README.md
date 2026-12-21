@@ -61,7 +61,7 @@ pytest tests/test_examples.py::test_comparisonAgainstMPS          # specific tes
 
 LEGO uses a modular architecture where constraint modules are conditionally loaded based on case study parameters:
 
-- **`LEGO/`**: Core optimization model. `LEGO.py` builds and solves Pyomo models; `modules/` contains constraint definitions for thermal generators, renewables, storage, reserves, import/export, and soft line limits.
+- **`LEGO/`**: Core optimization model. `LEGO.py` builds and solves Pyomo models; `modules/` contains constraint definitions for thermal generators, renewables, storage, reserves, import/export, soft line limits, and demand-side management (DSM).
 - **`InOutModule/`** (git submodule): Data I/O. `CaseStudy.py` loads all Excel input files and provides data manipulation methods; `SQLiteWriter.py` exports results to SQLite.
 - **`research/`**: Standalone experiment scripts. Each subfolder has its own README with usage details.
 
@@ -80,10 +80,14 @@ Case studies are defined by Excel files in a data directory (e.g. `data/example/
 | `Power_VRES.xlsx`                              | Renewable generator definitions                        |
 | `Power_Storage.xlsx`                           | Storage unit specifications                            |
 | `Power_Demand.xlsx`                            | Time-indexed demand profiles                           |
+| `Power_DemandNonDeferrable.xlsx`               | Part of the demand that cannot be shifted (DSM only)   |
+| `Power_DemandSideManagementPerNode.xlsx`       | Cost and maximum duration of shifts per node (DSM only) |
 | `Power_Inflows.xlsx`                           | Hydro inflow time series                               |
 | `Power_VRESProfiles.xlsx`                      | VRES capacity factor profiles                          |
 | `Power_WeightsRP.xlsx` / `Power_WeightsK.xlsx` | Time period weights                                    |
 | `Power_Hindex.xlsx`                            | Mapping between periods and representative periods     |
+
+The two DSM files are only read (and then required) if `pEnableDSM` is set to `Yes` in `Power_Parameters.xlsx`; the `pEnableDSM` row itself must always be present. See [`InOutModule/README.md`](InOutModule/README.md#demand-side-management-dsm-files) for their columns.
 
 ## Research Experiments
 

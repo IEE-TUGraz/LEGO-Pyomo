@@ -15,7 +15,7 @@ See `README.md` for project overview, setup, usage, and data structure.
 
 1. `CaseStudy(data_folder)` loads all Excel files
 2. `LEGO(cs)` creates an instance
-3. `lego.build_model()` creates a `pyo.ConcreteModel`, then calls `add_element_definitions_and_bounds()` and `add_constraints()` on each enabled module in fixed order: `power → thermalGen → vres → storage → secondReserve → importExport → softLineLoadLimits`
+3. `lego.build_model()` creates a `pyo.ConcreteModel`, then calls `add_element_definitions_and_bounds()` and `add_constraints()` on each enabled module in fixed order: `power → thermalGen → vres → storage → secondReserve → importExport → softLineLoadLimits → demandSideManagement`
 4. `lego.solve_model()` — for Gurobi, uses `gurobi_persistent` to access work units; solver options (`pDisableCrossover`, `pForceBarrier`, `pMIPGap`) are stored as plain attributes on the Pyomo model object in `_build_model()` and applied in `solve_model()`
 5. `SQLiteWriter.model_to_sqlite()` exports results
 
