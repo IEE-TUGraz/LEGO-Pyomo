@@ -1,3 +1,5 @@
+import typing
+
 import numpy as np
 import pandas as pd
 import pyomo.environ as pyo
@@ -10,13 +12,14 @@ printer = Printer.getInstance()
 
 
 @LEGOUtilities.safetyCheck_AddElementDefinitionsAndBounds
-def add_element_definitions_and_bounds(model: pyo.ConcreteModel, cs: CaseStudy) -> (list[pyo.Var], list[pyo.Var]):
+def add_element_definitions_and_bounds(model: pyo.ConcreteModel, cs: CaseStudy) -> typing.Tuple[list[pyo.Var], list[pyo.Var]]:
     # Lists for defining stochastic behavior. First stage variables are common for all scenarios, second stage variables are scenario-specific.
     first_stage_variables = []
     second_stage_variables = []
 
     # Sets
     model.i = pyo.Set(doc='Buses', initialize=cs.dPower_BusInfo.index.tolist())
+    model.i_zone = pyo.Set(doc='Bus-zone mapping (i, zone)', initialize=[(i, z) for i, z in cs.dPower_BusInfo['z'].items()])
     model.slack_node = pyo.Set(doc='Slack bus', initialize=[cs.dPower_Parameters['is']])
 
     model.c = pyo.Set(doc='Circuits', initialize=cs.dPower_Network.index.get_level_values('c').unique().tolist())
@@ -31,6 +34,8 @@ def add_element_definitions_and_bounds(model: pyo.ConcreteModel, cs: CaseStudy) 
 
     model.g = pyo.Set(doc='Generators')
     model.gi = pyo.Set(doc='Generator g connected to bus i', within=model.g * model.i)
+    model.tec = pyo.Set(doc='All generator technologies')
+    model.gtec = pyo.Set(doc='Technology of generator g', within=model.g * model.tec)
 
     # NOTE: We initialize it here and update it in add_constraints when gi is complete
     model.gi_node = {}  # bus i -> list of generators at that bus (for O(1) lookups)
