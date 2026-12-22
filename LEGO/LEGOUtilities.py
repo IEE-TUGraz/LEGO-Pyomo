@@ -11,7 +11,9 @@ import matplotlib.pyplot as plt
 import pandas as pd
 import py7zr
 import pyomo.environ as pyo
+from pyomo.core.expr import identify_variables
 from pyomo.repn import generate_standard_repn
+from pyomo.util.infeasible import find_infeasible_constraints, find_infeasible_bounds
 
 from InOutModule import ExcelReader
 from InOutModule.printer import Printer

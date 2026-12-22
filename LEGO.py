@@ -9,15 +9,15 @@ from pyomo.core import NameLabeler
 from pyomo.core.base.var import IndexedVar
 from rich_argparse import RichHelpFormatter
 
-from InOutModule import SQLiteWriter
+from InOutModule import SQLiteWriter, ExcelWriter
 from InOutModule.CaseStudy import CaseStudy
-from InOutModule.ExcelWriter import ExcelWriter
 from InOutModule.printer import Printer
 from LEGO.LEGO import LEGO, ModelType
 from LEGO.LEGOUtilities import analyze_infeasible_constraints
-
 from tools.checkSocpExactness import check_exactness_of_socp_solution
+
 LOGFILE = "LEGO.log"
+
 printer = Printer.getInstance()
 printer.set_logfile(LOGFILE)
 
@@ -34,7 +34,7 @@ def directory_path(string):
         raise argparse.ArgumentTypeError(f"Directory path not valid: '{string}'")
 
 
-def process_results(model_results):
+def process_results(model_results, lego, model, model_type):
     logger = logging.getLogger('pyomo.util.infeasible')
     logger.setLevel(logging.INFO)
 
@@ -46,13 +46,13 @@ def process_results(model_results):
 
     match model_results.solver.termination_condition:
         case pyo.TerminationCondition.optimal:
-            match args.modelType:
+            match model_type:
                 case ModelType.DETERMINISTIC:
                     printer.success(f"Optimal solution: {pyo.value(model.objective):.4f}\n")
                 case ModelType.EXTENSIVE_FORM:
                     printer.success(f"Optimal solution: {lego._extensive_form.get_objective_value():.4f}\n")
                 case _:
-                    printer.warning(f"Model type {args.modelType} not fully tested yet, no objective value reported.\n")
+                    printer.warning(f"Model type {model_type} not fully tested yet, no objective value reported.\n")
         case pyo.TerminationCondition.infeasible | pyo.TerminationCondition.unbounded:
             printer.error(f"Model returned as {model_results.solver.termination_condition}")
             analyze_infeasible_constraints(model)
@@ -69,6 +69,7 @@ def report_socp_metrics(model, label):
             for i in model.i
         )
 
+    pns = weighted_sum(model.vPNS)
     eps = weighted_sum(model.vEPS)
     voltage_slack = 0.0
     if model.pEnableSoftVoltageLimits:
@@ -89,7 +90,7 @@ def report_socp_metrics(model, label):
     )
 
 
-def solve_with_optional_socp_tightening(lego, model):
+def solve_with_optional_socp_tightening(lego, model, args):
     if not args.socp_two_stage:
         return lego.solve_model(model_type=args.modelType)
 
@@ -166,65 +167,117 @@ def solve_with_optional_socp_tightening(lego, model):
     return voltage_results, primary_timing + loss_timing + voltage_timing, pyo.value(reporting_objective)
 
 
-parser.add_argument("caseStudyDirectory", type=directory_path, help="Path to folder containing data for LEGO model")
-parser.add_argument("modelType", default=ModelType.DETERMINISTIC, type=lambda s: ModelType[s], choices=list(ModelType), nargs="?", help="ModelType of first model")
-parser.add_argument("--socp-hierarchical", "--socp-two-stage", dest="socp_two_stage", action="store_true", help="Solve BFM hierarchically: system objective, losses, then voltage soft-limit violations")
-parser.add_argument("--socp-primary-relative-tolerance", type=float, default=1e-6, help="Relative primary-objective degradation allowed after phase 1 (default: 1e-6)")
-parser.add_argument("--socp-primary-absolute-tolerance", type=float, default=1e-8, help="Absolute primary-objective degradation allowed after phase 1 (default: 1e-8)")
-parser.add_argument("--socp-loss-relative-tolerance", type=float, default=1e-6, help="Relative loss degradation allowed in phase 3 (default: 1e-6)")
-parser.add_argument("--socp-loss-absolute-tolerance", type=float, default=1e-8, help="Absolute loss degradation allowed in phase 3 (default: 1e-8)")
-parser.add_argument("--socp-voltage-slack-factor", type=float, default=None, help="Voltage-slack penalty as a factor of ENS cost; default keeps the model value 0.0001")
-args = parser.parse_args()
-pns = weighted_sum(model.vPNS)
+def main(args, k_start, k_end):
+    # Load case study
+    printer.information(f"Loading case study from '{args.caseStudyDirectory}'")
+    start_time = time.time()
+    cs = CaseStudy(args.caseStudyDirectory)
+    printer.information(f"Loading case study took {time.time() - start_time:.2f} seconds")
 
-# Load case study
-printer.information(f"Loading case study from '{args.caseStudyDirectory}'\n")
-start_time = time.time()
-cs = CaseStudy(args.caseStudyDirectory)
-cs = cs.filter_timesteps('k00001','k001000')
+    if k_start and k_end:
+        printer.information(f"Limiting K values to '{k_start}'<= k_values <= '{k_end}'")
+        cs.filter_timesteps(k_start, k_end, True, False)
 
-if number_of_rps > 0:
-    cs.apply_kmedoids_aggregation(number_of_rps, length_of_rps)
+    if args.numberOfRPs > 0:
+        cs.apply_kmedoids_aggregation(args.numberOfRPs, args.lengthOfRPs)
 
-    lego = LEGO(cs)
+    rh_length = cs.dGlobal_Parameters["pMovingWindowLength"]
+    rh_overlap = cs.dGlobal_Parameters["pMovingWindowOverlap"]
 
-    # Build LEGO model
-    printer.information("Building LEGO model")
-    model, timing = lego.build_model(model_type=model_type)
-    printer.information(f"Building LEGO model took {timing:.2f} seconds")
+    # Check if moving window is disabled (both parameters are 0)
+    use_moving_window = rh_length > 0 and rh_overlap >= 0
 
-    # Solve LEGO model
-    printer.information("Solving LEGO model")
-    results, timing, objective_value = lego.solve_model(model_type=model_type)
-    printer.information(f"Solving LEGO model took {timing:.2f} seconds")
+    if not use_moving_window:
+        printer.information("Moving window disabled - running entire problem at once\n")
 
-    infeasible_logger = logging.getLogger('pyomo.util.infeasible')
-    infeasible_logger.setLevel(logging.INFO)
+        lego = LEGO(cs)
 
-    # Ensure there is a handler attached
-    if not infeasible_logger.handlers:
-        handler = logging.StreamHandler()
-        handler.setFormatter(logging.Formatter('%(message)s'))
-        infeasible_logger.addHandler(handler)
+        # Build LEGO model
+        printer.information("Building LEGO model")
+        model, timing = lego.build_model(model_type=args.modelType)
+        printer.information(f"Building LEGO model took {timing:.2f} seconds")
 
-    match results.solver.termination_condition:
-        case pyo.TerminationCondition.optimal:
-            match model_type:
-                case ModelType.DETERMINISTIC:
-                    printer.success(f"Optimal solution: {pyo.value(model.objective):.4f}")
-                case ModelType.EXTENSIVE_FORM:
-                    printer.success(f"Optimal solution: {lego._extensive_form.get_objective_value():.4f}")
-                case _:
-                    printer.warning(f"Model type {model_type} not fully tested yet, no objective value reported.")
-        case pyo.TerminationCondition.infeasible | pyo.TerminationCondition.unbounded:
-            printer.error(f"Model returned as {results.solver.termination_condition}, logging infeasible constraints:")
-            log_infeasible_constraints(model, log_expression=False)
-        case _:
-            printer.warning(f"Solver terminated with condition: {results.solver.termination_condition}")
+        # Solve LEGO model
+        printer.information("Solving LEGO model")
+        try:
+            results, timing, objective_value = solve_with_optional_socp_tightening(lego, model, args)
+            printer.information(f"Solving LEGO model took {timing:.2f} seconds\n")
+            process_results(results, lego, model, args.modelType)
+            check_exactness_of_socp_solution(lego)
+        except NoFeasibleSolutionError:
+            printer.error("No feasible solution found!")
+            analyze_infeasible_constraints(model)
+            exit(1)
+
+    else:
+        printer.information(f"Using moving window: length={rh_length}, overlap={rh_overlap}\n")
+
+        model_old = None
+        total_timesteps = len(cs.dPower_WeightsK.index.unique())
+        k_padding = len(cs.dPower_WeightsK.index.unique()[0]) - 1
+
+        start_timestep = 1
+        while start_timestep <= total_timesteps:
+            start_time_iteration = time.time()
+
+            # Calculate the end of the window
+            end_timestep = min(start_timestep + rh_length - 1, total_timesteps)
+
+            # Format timestep strings for filtering and printing
+            start_k = f"k{start_timestep:0{k_padding}}"
+            end_k = f"k{end_timestep:0{k_padding}}"
+            print(f"Start k: {start_k}, End k: {end_k}")
+
+            cs.constraints_active_k = [f"k{i:0{k_padding}}" for i in range(start_timestep, end_timestep + 1)]
+            printer.information(f"Processing window from {start_k} to {end_k}...")
+
+            cut_cs = cs.filter_timesteps(cs.dPower_WeightsK.index.unique()[0], end_k)
+
+            lego = LEGO(cut_cs)
+            printer.information(f"Loading case study took {time.time() - start_time_iteration:.2f} seconds")
+
+            # Build LEGO model
+            printer.information("Building LEGO model")
+            model, timing = lego.build_model(model_type=args.modelType)
+            printer.information(f"Building LEGO model took {timing:.2f} seconds")
+
+            if model_old is not None:
+                new_end = f"k{start_timestep-1:05}"
+                print(f"New end: {new_end}")
+                for component in list(model_old.component_objects()):
+                    if isinstance(component, IndexedVar):
+                        indices = [str(i) for i in component.index_set().subsets()]
+
+                        if "k" in indices:
+                            new_component = getattr(model, str(component))
+                            for n, v in list(component.items()):
+                                if n[(indices.index('k'))] <= new_end:
+                                    if v.value is not None:
+                                        new_component[n].fix(pyo.value(v))  # TODO skip validation
+
+            # Solve LEGO model
+            printer.information("Solving LEGO model")
+            try:
+                results, timing, objective_value = solve_with_optional_socp_tightening(lego, model, args)
+                printer.information(f"Solving LEGO model took {timing:.2f} seconds")
+                process_results(results, lego, model, args.modelType)
+                check_exactness_of_socp_solution(lego)
+            except NoFeasibleSolutionError:
+                printer.error(f"No feasible solution found for window {start_k} to {end_k}!")
+                analyze_infeasible_constraints(model)
+                exit(1)
+
+            if start_timestep + rh_length >= total_timesteps:
+                break
+            model_old = model
+            start_timestep += rh_length - rh_overlap
+
+    printer.information(f"Finished in {time.time() - start_time:.2f} seconds")
 
     SQLiteWriter.model_to_sqlite(model, "model.sqlite")
-    ExcelWriter.model_to_excel(model, "model.xlsx")
     model.write("model.mps", io_options={'labeler': NameLabeler()})
+    if not args.skipExcel:
+        ExcelWriter.model_to_excel(model, "model.xlsx")
 
 
 if __name__ == "__main__":
@@ -234,6 +287,13 @@ if __name__ == "__main__":
     parser.add_argument("--numberOfRPs", type=int, default=0, help="Number of representative periods to cluster the data into")
     parser.add_argument("--lengthOfRPs", type=int, default=24, help="Hours per representative period (e.g., 24, 48)")
     parser.add_argument("--limitK", type=str, help="Limit the ks, format: 'k0025-k0048'", nargs="?", default=None)
+    parser.add_argument("--skipExcel", action="store_true", help="Do not write model.xlsx (useful for large cases, which can exceed the Excel row limit)")
+    parser.add_argument("--socp-hierarchical", "--socp-two-stage", dest="socp_two_stage", action="store_true", help="Solve BFM hierarchically: system objective, losses, then voltage soft-limit violations")
+    parser.add_argument("--socp-primary-relative-tolerance", type=float, default=1e-6, help="Relative primary-objective degradation allowed after phase 1 (default: 1e-6)")
+    parser.add_argument("--socp-primary-absolute-tolerance", type=float, default=1e-8, help="Absolute primary-objective degradation allowed after phase 1 (default: 1e-8)")
+    parser.add_argument("--socp-loss-relative-tolerance", type=float, default=1e-6, help="Relative loss degradation allowed in phase 3 (default: 1e-6)")
+    parser.add_argument("--socp-loss-absolute-tolerance", type=float, default=1e-8, help="Absolute loss degradation allowed in phase 3 (default: 1e-8)")
+    parser.add_argument("--socp-voltage-slack-factor", type=float, default=None, help="Voltage-slack penalty as a factor of ENS cost; default keeps the model value 0.0001")
     args = parser.parse_args()
 
     if args.limitK is not None:
@@ -242,4 +302,4 @@ if __name__ == "__main__":
         k_start = None
         k_end = None
 
-    main(args.caseStudyDirectory, args.modelType, args.numberOfRPs, args.lengthOfRPs, k_start, k_end)
+    main(args, k_start, k_end)
