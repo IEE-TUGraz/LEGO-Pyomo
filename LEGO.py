@@ -175,7 +175,7 @@ parser.add_argument("--socp-loss-relative-tolerance", type=float, default=1e-6, 
 parser.add_argument("--socp-loss-absolute-tolerance", type=float, default=1e-8, help="Absolute loss degradation allowed in phase 3 (default: 1e-8)")
 parser.add_argument("--socp-voltage-slack-factor", type=float, default=None, help="Voltage-slack penalty as a factor of ENS cost; default keeps the model value 0.0001")
 args = parser.parse_args()
-    pns = weighted_sum(model.vPNS)
+pns = weighted_sum(model.vPNS)
 
 # Load case study
 printer.information(f"Loading case study from '{args.caseStudyDirectory}'\n")
@@ -183,8 +183,8 @@ start_time = time.time()
 cs = CaseStudy(args.caseStudyDirectory)
 cs = cs.filter_timesteps('k00001','k001000')
 
-    if number_of_rps > 0:
-        cs.apply_kmedoids_aggregation(number_of_rps, length_of_rps)
+if number_of_rps > 0:
+    cs.apply_kmedoids_aggregation(number_of_rps, length_of_rps)
 
     lego = LEGO(cs)
 
