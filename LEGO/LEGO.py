@@ -81,6 +81,49 @@ class LEGO:
 
         return self.model, self.timings["model_building"]
 
+    def _get_solver_options(self, model_type: ModelType, solver_name: str) -> dict[str, typing.Any]:
+        """
+        Collects the solver options from Global_Parameters and translates them to Gurobi parameters.
+        Options which are set as attributes of the model (e.g., 'model.pMIPGap = 0.01') take precedence over Global_Parameters.
+        :return: Dictionary with Gurobi parameters (only includes parameters that differ from the solver default)
+        """
+
+        def get(option: str):
+            if hasattr(self.model, option):
+                return pyo.value(getattr(self.model, option))
+            return self.cs.dGlobal_Parameters.get(option)
+
+        options = {}
+        if get("pDisableCrossover"):
+            options["Crossover"] = 0
+        if get("pForceBarrier"):
+            options["Method"] = 2
+            options["NodeMethod"] = 2
+        if get("pBarHomogeneous"):
+            options["BarHomogeneous"] = 1
+        if get("pMIPGap") is not None:
+            options["MIPGap"] = get("pMIPGap")
+        if get("pNumericFocus") is not None:
+            options["NumericFocus"] = get("pNumericFocus")
+        if get("pBarConvTol") is not None:
+            options["BarConvTol"] = get("pBarConvTol")
+            options["BarQCPConvTol"] = get("pBarConvTol")  # Gurobi ignores BarConvTol for models with quadratic constraints (e.g., SOCP)
+        if get("pWorkLimit") is not None:
+            options["WorkLimit"] = get("pWorkLimit")
+
+        if not options:
+            return options
+
+        if "gurobi" not in solver_name.lower():
+            printer.warning(f"Solver options are only supported for Gurobi, ignoring them for '{solver_name}': {options}")
+            return {}
+        if model_type not in (ModelType.DETERMINISTIC, ModelType.EXTENSIVE_FORM):
+            printer.warning(f"Solver options are not supported for model type '{model_type.value}', ignoring them: {options}")
+            return {}
+
+        printer.information(f"Using solver options: {options}")
+        return options
+
     def solve_model(self, model_type: ModelType = ModelType.DETERMINISTIC, solver_name: str = None, already_solved_ok=False) -> (pyomo.opt.results.results_.SolverResults, float, float):
 
         if not already_solved_ok and self.results is not None:
@@ -95,6 +138,8 @@ class LEGO:
         if not hasattr(self.model, 'dual'):
             self.model.dual = pyo.Suffix(direction=pyo.Suffix.IMPORT)
 
+        solver_options = self._get_solver_options(model_type, solver_name)
+
         start_time = time.time()
         self.work_units = None  # Initialize work_units
         match model_type:
@@ -103,15 +148,8 @@ class LEGO:
                 if solver_name.lower() in ['gurobi', 'gurobi_persistent']:
                     optimizer = pyo.SolverFactory('gurobi_persistent')
                     optimizer.set_instance(self.model)
-                    if getattr(self.model, 'pDisableCrossover', False):
-                        optimizer.options['Crossover'] = 0
-                    if getattr(self.model, 'pForceBarrier', False):
-                        optimizer.options['Method'] = 2
-                        optimizer.options['NodeMethod'] = 2
-                    if getattr(self.model, 'pMIPGap', None) is not None:
-                        optimizer.options['MIPGap'] = self.model.pMIPGap
-                    if getattr(self.model, 'pWorkLimit', None) is not None:
-                        optimizer.options['WorkLimit'] = self.model.pWorkLimit
+                    for option, value in solver_options.items():
+                        optimizer.options[option] = value
                     try:
                         results = optimizer.solve(tee=True)
                     except Exception as e:
@@ -151,7 +189,7 @@ class LEGO:
                 if solver_name != self.solver_name:
                     raise RuntimeError(f"Optimizer name {solver_name} does not match the one used to build the model ({self.solver_name}), please use the same optimizer name when solving using the 'ExtensiveForm' model type")
                 start_time = time.time()
-                results = self._extensive_form.solve_extensive_form()
+                results = self._extensive_form.solve_extensive_form(solver_options=solver_options)
                 stop_time = time.time()
                 objective_value = self._extensive_form.get_objective_value() if results.solver.termination_condition == pyo.TerminationCondition.optimal else -1
 
