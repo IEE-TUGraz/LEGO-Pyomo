@@ -1,575 +1,95 @@
+import typing
 from io import BytesIO
 from pathlib import Path
 
-import pyomo.environ as pyo
 import matplotlib.pyplot as plt
-from matplotlib.colors import LinearSegmentedColormap
 import numpy as np
+import pyomo.environ as pyo
+from matplotlib.colors import LinearSegmentedColormap
 from openpyxl import load_workbook
 from openpyxl.drawing.image import Image as ExcelImage
 
 from InOutModule.CaseStudy import CaseStudy
 from LEGO import LEGOUtilities
 
-# -----------------------------------------------------------------------------
-# Demand-side management components for LEGO Pyomo models.
-# Adds flexible-demand parameters, shift variables, deferral state, and
-# heatmap and Excel reporting helpers.
-# ------------------------------------------------------------------------------
 
-# Fixed maximum number of timesteps for demand anticipation or delay. (for now)
-_DSM_SHIFT_TAU = 2
-
-
-# -----------------------------------------------------------------------------
-# add_element_definitions_and_bounds
-#
-# Adds DSM parameters, variables, sets, and the modified-demand expression.
-#
-# model: LEGO Pyomo concrete model containing rp, k, i, pDemandP, and scaling parameters.
-# cs: Case study providing non-deferrable demand and cost scaling.
-# returns: First-stage and second-stage variable lists.
-# -----------------------------------------------------------------------------
 @LEGOUtilities.safetyCheck_AddElementDefinitionsAndBounds
-def add_element_definitions_and_bounds(model: pyo.ConcreteModel, cs: CaseStudy):
+def add_element_definitions_and_bounds(model: pyo.ConcreteModel, cs: CaseStudy) -> typing.Tuple[list[pyo.Var], list[pyo.Var]]:
+    # Lists for defining stochastic behavior. First stage variables are common for all scenarios, second stage variables are scenario-specific.
     first_stage_variables = []
     second_stage_variables = []
 
-    # -------------------------------------------------------------------------
-    # 1) Parameters
-    # -------------------------------------------------------------------------
+    # Parameters
+    model.pDemandND = pyo.Param(model.rp, model.k, model.i, initialize=cs.dPower_DemandNonDeferrable["value"], doc='Non-deferrable part of the original demand at bus i in representative period rp and timestep k', )
+    model.pFlexibleDemand = pyo.Param(model.rp, model.k, model.i, initialize=lambda m, rp, k, i: max(0.0, m.pDemandP[rp, k, i] - m.pDemandND[rp, k, i], ), doc="Flexible part of the original demand profile", )
+    model.pShiftCost = pyo.Param(model.i, initialize=cs.dPower_DemandSideManagementPerNode["ShiftCost"], doc="Per-node cost of demand shifting [€/(MW*timestep)]")
+    model.pMaxDSMShift = pyo.Param(model.i, initialize=cs.dPower_DemandSideManagementPerNode["MaximumShift"], doc="Maximum amount of timesteps which the demand at this node can be shifted [timestep]")
 
-    # Definition of non-deferrable demand (D^0))
-    model.pDemandND = pyo.Param(
-        model.rp,
-        model.k,
-        model.i,
-        initialize=cs.dPower_DemandNonDeferrable["value"],
-        doc='Non-deferrable part of the original demand at bus i in representative period rp and timestep k',
-    )
+    # Variables
+    model.vDemandIncrease = pyo.Var(model.rp, model.k, model.i, within=pyo.NonNegativeReals, bounds=lambda m, rp, k, i: (0, m.pFlexibleDemand[rp, k, i]), doc="Demand increased (d^+) [MWh]")
+    first_stage_variables += [model.vDemandIncrease]
+    model.vDemandDecrease = pyo.Var(model.rp, model.k, model.i, within=pyo.NonNegativeReals, bounds=lambda m, rp, k, i: (0, m.pFlexibleDemand[rp, k, i]), doc="Demand decrease (d^-) [MWh]")
+    first_stage_variables += [model.vDemandDecrease]
+    model.vDemandDeferral = pyo.Var(model.rp, model.k, model.i, within=pyo.Reals, doc="Accumulated demand deferral state (e_t) [MWh]")
+    first_stage_variables += [model.vDemandDeferral]
 
-    # Definition of deferrable/flexible demand (D^flex = D^total - D^0)
-    model.pFlexibleDemand = pyo.Param(
-        model.rp,
-        model.k,
-        model.i,
-        initialize=lambda m, rp, k, i: max(
-            0.0, m.pDemandP[rp, k, i] - m.pDemandND[rp, k, i]
-        ),
-        doc="Flexible part of the original demand profile",
-    )
+    # Binaries
+    model.bIncrease = pyo.Var(model.rp, model.k, model.i, within=pyo.Binary, doc="1 if demand is increased, 0 otherwise (\\delta_t)")
+    first_stage_variables += [model.bIncrease]
 
-    # Definition of shift costs for anticipated and delayed demand (C^shift)
-    lower_shift_cost = 10000
-    shift_cost_scale = cs.dGlobal_Parameters["pCostScalingFactor"]
-    shift_cost = lower_shift_cost * shift_cost_scale
+    # Pre-Calculated helpers
+    model.hDSMFutureTimesteps = {i: {k: LEGOUtilities.set_range_cyclic(model.k, model.k.ord(k) + 1, model.k.ord(k) + model.pMaxDSMShift[i], True) for k in model.k} for i in model.i}  # Set of all relevant future timesteps for DSM for each i and k
+    model.hDSMPastTimesteps = {i: {k: LEGOUtilities.set_range_cyclic(model.k, model.k.ord(k) - model.pMaxDSMShift[i] + 1, model.k.ord(k), True) for k in model.k} for i in model.i}  # Set of all relevant past timesteps for DSM for each i and k
 
-    # Definition of anticipated demand costs per timestep (C^shift for anticipated demand)
-    model.pCostAnticipated = pyo.Param(
-        model.rp,
-        model.k,
-        model.i,
-        initialize={
-            (rp, k, i): shift_cost
-            for rp in model.rp
-            for k in model.k
-            for i in model.i
-        },
-        mutable=True,
-        doc="Uniform per-timestep cost of anticipated demand shifting [€/MWh scaled by model cost factor]",
-    )
-
-    # Definition of delayed demand costs per timestep (C^shift for delayed demand)
-    model.pCostDelayed = pyo.Param(
-        model.rp,
-        model.k,
-        model.i,
-        initialize={
-            (rp, k, i): shift_cost
-            for rp in model.rp
-            for k in model.k
-            for i in model.i
-        },
-        mutable=True,
-        doc="Uniform per-timestep cost of delayed demand shifting [€/MWh scaled by model cost factor]",
-    )
-
-    # print("Loaded non-deferrable demand parameter:")
-    # print(list(model.pDemandND.items())[:9])'
-
-    # Definition of maximum anticipated demand per timestep (D^flex for anticipated demand)
-    model.pMaxAnticipatedDemand = pyo.Param(
-        model.rp,
-        model.k,
-        model.i,
-        initialize={
-            (rp, k, i): model.pFlexibleDemand[rp, k, i]
-            for rp in model.rp
-            for k in model.k
-            for i in model.i
-        },
-        mutable=True,
-        doc="Maximum anticipated demand per (rp, k, i)",
-    )
-
-    # Definition of maximum delayed demand per timestep (D^flex for delayed demand)
-    model.pMaxDelayedDemand = pyo.Param(
-        model.rp,
-        model.k,
-        model.i,
-        initialize={
-            (rp, k, i): model.pFlexibleDemand[rp, k, i]
-            for rp in model.rp
-            for k in model.k
-            for i in model.i
-        },
-        mutable=True,
-        doc="Maximum delayed demand per (rp, k, i)",
-    )
-
-    # -------------------------------------------------------------------------
-    # 2) Allowed shift combinations
-    # -------------------------------------------------------------------------
-    
-    # -------------------------------------------------------------------------
-    # initialize_A
-    #
-    # Creates source/destination pairs for shifts to earlier timesteps.
-    #
-    # model: The current Pyomo model.
-    # returns: Cyclic tuples for the A set.
-    # -------------------------------------------------------------------------
-    def initialize_A(model):
-        pairs = []
-        k_list = list(model.k.ordered_data())
-        n_k = len(k_list)
-        for rp in model.rp:
-            for source_position, source in enumerate(k_list):
-                for offset in range(1, _DSM_SHIFT_TAU):
-                    destination_position = (source_position - offset) % n_k
-                    pairs.append((rp, source, k_list[destination_position]))
-        return pairs
-
-    # -------------------------------------------------------------------------
-    # initialize_D
-    #
-    # Creates source/destination pairs for shifts to later timesteps.
-    #
-    # model: The current Pyomo model.
-    # returns: Cyclic tuples for the D set.
-    # -------------------------------------------------------------------------
-    def initialize_D(model):
-        pairs = []
-        k_list = list(model.k.ordered_data())
-        n_k = len(k_list)
-        for rp in model.rp:
-            for source_position, source in enumerate(k_list):
-                for offset in range(1, _DSM_SHIFT_TAU + 1):
-                    destination_position = (source_position + offset) % n_k
-                    pairs.append((rp, source, k_list[destination_position]))
-        return pairs
-
-    model.A = pyo.Set(
-        doc="Demand shifts to an earlier timestep, limited by Tau",
-        dimen=3,
-        initialize=initialize_A,
-    )
-    model.D = pyo.Set(
-        doc="Demand shifts to a later timestep, limited by Tau",
-        dimen=3,
-        initialize=initialize_D,
-    )
-
-    # -------------------------------------------------------------------------
-    # 3) Variables
-    # -------------------------------------------------------------------------
-
-    # Definition of anticipated demand variable (d^+)
-    model.vDemandAnticipated = pyo.Var(
-        model.rp,
-        model.k,
-        model.i,
-        within=pyo.NonNegativeReals,
-        bounds=lambda m, rp, k, i: (0, m.pMaxAnticipatedDemand[rp, k, i]),
-        initialize=0.0,
-    )
-
-    # Definition of delayed demand variable (d^-)
-    model.vDemandDelayed = pyo.Var(
-        model.rp,
-        model.k,
-        model.i,
-        within=pyo.NonNegativeReals,
-        bounds=lambda m, rp, k, i: (0, m.pMaxDelayedDemand[rp, k, i]),
-        initialize=0.0,
-    )
-
-    # Definition of anticipated demand shift variable (d^+_shift)
-    model.vDemandAnticipatedShift = pyo.Var(
-        model.A,
-        model.i,
-        within=pyo.NonNegativeReals,
-        initialize=0.0,
-        doc="Flexible demand shifted from source to an earlier timestep",
-    )
-
-    # Definition of delayed demand shift variable (d^-_shift)
-    model.vDemandDelayedShift = pyo.Var(
-        model.D,
-        model.i,
-        within=pyo.NonNegativeReals,
-        initialize=0.0,
-        doc="Flexible demand shifted from source to a later timestep",
-    )
-
-    # Each A/D variable represents one physical source-to-destination shift.
-
-    # Definition of accumulated demand deferral variable (e_t)
-    model.vDemandDeferral = pyo.Var(
-        model.rp,
-        model.k,
-        model.i,
-        within=pyo.Reals,
-        initialize=0.0,
-        doc="Accumulated demand deferral state e_t [MWh]",
-    )
-
-    # Definition of binary switch for anticipated demand (b^+)
-    model.bAnticipate = pyo.Var(
-        model.rp,
-        model.k,
-        model.i,
-        within=pyo.Binary,
-        initialize=0,
-        doc="Binary switch: 1 if demand is anticipated, 0 otherwise",
-        )
-
-    # Definition of binary switch for delayed demand (b^-)
-    model.bDelay = pyo.Var(
-        model.rp,
-        model.k,
-        model.i,
-        within=pyo.Binary,
-        initialize=0,
-        doc="Binary switch: 1 if demand is delayed, 0 otherwise"
-    )
-
-    # -------------------------------------------------------------------------
-    # 4) Derived demand expression
-    # -------------------------------------------------------------------------
-
-    # Definition of total demand expression (D^total = D^0 + D^flex + d^+ - d^-)
-    model.vDemand = pyo.Expression(
-        model.rp,
-        model.k,
-        model.i,
-        rule=lambda m, rp, k, i: (
-            m.pDemandND[rp, k, i]
-            + m.pFlexibleDemand[rp, k, i]
-            + m.vDemandAnticipated[rp, k, i]
-            - m.vDemandDelayed[rp, k, i]
-        ),
-    )
-
-    # -------------------------------------------------------------------------
-    # 5) Debug prints
-    # -------------------------------------------------------------------------
-
-    # Output for rp and k sets
-    # print("rp:")
-    # for rp in model.rp:
-    #     print("  ", rp)
-    
-    # print("k:")
-    # for k in sorted(model.k):
-    #     print("  ", k)
-
-    # Output number of values for the sets
-    print(f"Counters for sets:")
-    print(f"   rp: {len(model.rp)}")
-    print(f"   k: {len(model.k)}")
-    print(f"   A: {len(model.A)}")
-    print(f"   D: {len(model.D)}")
-
-    # print("Anticipating pairs A (source, destination):")
-    # for rp in model.rp:
-    #     pairs = [
-    #         (source, destination)
-    #         for rp_pair, source, destination in model.A
-    #         if rp_pair == rp
-    #     ]
-    #     print(f"   rp = {rp}: {pairs}")
-
-    # print("Delaying pairs D (source, destination):")
-    # for rp in model.rp:
-    #     pairs = [
-    #         (source, destination)
-    #         for rp_pair, source, destination in model.D
-    #         if rp_pair == rp
-    #     ]
-    #     print(f"   rp = {rp}: {pairs}")
-
-    # print("Demand decomposition:")
-    # for rp in model.rp:
-    #     for k in sorted(model.k, key=lambda x: model.k.ord(x)):
-    #         for i in model.i:
-    #             print(
-    #                 "rp =", rp,
-    #                 "k =", k,
-    #                 "i =", i,
-    #                 f"pDemandND = {pyo.value(model.pDemandND[rp, k, i]):.3f}, "
-    #                 f"D_A = {pyo.value(model.vDemandAnticipated[rp, k, i]):.3f}, "
-    #                 f"D_D = {pyo.value(model.vDemandDelayed[rp, k, i]):.3f}, "
-    #                 f"C_A = {pyo.value(model.pCostAnticipated[rp, k, i]):.5f}, "
-    #                 f"C_D = {pyo.value(model.pCostDelayed[rp, k, i]):.5f}, "
-    #                 f"vDemand = {pyo.value(model.vDemand[rp, k, i]):.3f}, "
-    #                 f"deferral = {pyo.value(model.vDemandDeferral[rp, k, i]):.2f}, "
-    #                 f"bA =", pyo.value(model.bAnticipate[rp, k, i]),
-    #                 f"bD =", pyo.value(model.bDelay[rp, k, i]),
-    #             )
-
-    # -------------------------------------------------------------------------
-    # 6) Return variable components for the safety checker
-    # -------------------------------------------------------------------------
-
-    first_stage_variables = [
-        model.vDemandAnticipated,
-        model.vDemandDelayed,
-        model.vDemandAnticipatedShift,
-        model.vDemandDelayedShift,
-        model.vDemandDeferral,
-        model.bAnticipate,
-        model.bDelay,
-    ]
     return first_stage_variables, second_stage_variables
 
-# -----------------------------------------------------------------------------
-# 7) Constraints
-# -----------------------------------------------------------------------------
 
-# -----------------------------------------------------------------------------
-# add_constraints
-#
-# Adds demand-shift conservation, deferral, and binary-gate constraints.
-#
-# model: LEGO Pyomo model containing the DSM components.
-# cs: Case study argument required by LEGO's module interface.
-# returns: 0.0 as the module-level first-stage objective contribution.
-# -----------------------------------------------------------------------------
 @LEGOUtilities.safetyCheck_addConstraints([add_element_definitions_and_bounds])
 def add_constraints(model: pyo.ConcreteModel, cs: CaseStudy):
-    timestep_order = list(model.k.ordered_data())
-    timestep_positions = {k: position for position, k in enumerate(timestep_order)}
-
-    # -------------------------------------------------------------------------
-    # cyclic_timestep
-    #
-    # Returns a timestep after cyclically applying an offset.
-    #
-    # k: Source timestep.
-    # offset: Relative timestep offset.
-    # returns: The cyclically resolved timestep.
-    # -------------------------------------------------------------------------
-    def cyclic_timestep(k, offset):
-        return timestep_order[
-            (timestep_positions[k] + offset) % len(timestep_order)
-        ]
-
-    # -------------------------------------------------------------------------
-    # eDemandShiftIn
-    #
-    # Balances anticipated/delayed demand entering a timestep.
-    #
-    # m/rp/k/i: The model and active index values.
-    # returns: The entering-shift equality constraint.
-    # -------------------------------------------------------------------------
-    @model.Constraint(model.rp, model.k, model.i, doc="Shifted demand entering a timestep")
-    def eDemandShiftIn(m, rp, k, i):
-        # Anticipated and delayed shifts entering k must equal net anticipated demand at k.
-        return m.vDemandAnticipated[rp, k, i] == sum(
-            m.vDemandAnticipatedShift[rp, source, destination, i]
-            for rp_pair, source, destination in m.A
-            if rp_pair == rp and destination == k
-        ) + sum(
-            m.vDemandDelayedShift[rp, source, destination, i]
-            for rp_pair, source, destination in m.D
-            if rp_pair == rp and destination == k
-        )
-
-    # -------------------------------------------------------------------------
-    # eDemandShiftOut
-    #
-    # Balances anticipated/delayed demand leaving a timestep.
-    #
-    # m/rp/k/i: The model and active index values.
-    # returns: The leaving-shift equality constraint.
-    # -------------------------------------------------------------------------
-    @model.Constraint(model.rp, model.k, model.i, doc="Shifted demand leaving a timestep")
-    def eDemandShiftOut(m, rp, k, i):
-        # Anticipated and delayed shifts leaving k must equal net delayed demand at k.
-        return m.vDemandDelayed[rp, k, i] == sum(
-            m.vDemandDelayedShift[rp, source, destination, i]
-            for rp_pair, source, destination in m.D
-            if rp_pair == rp and source == k
-        ) + sum(
-            m.vDemandAnticipatedShift[rp, source, destination, i]
-            for rp_pair, source, destination in m.A
-            if rp_pair == rp and source == k
-        )
-
-    # -------------------------------------------------------------------------
-    # eDemandEnergyBalance
-    #
-    # Conserves flexible demand within each representative period and bus.
-    #
-    # m/rp/i: The model and active index values.
-    # returns: The total anticipation equals total delay constraint.
-    # -------------------------------------------------------------------------
-    @model.Constraint(model.rp, model.i, doc="Flexible demand is conserved")
-    def eDemandEnergyBalance(m, rp, i):
-        # Total anticipation and total delay must be equal within every representative period.
-        return sum(m.vDemandAnticipated[rp, k, i] for k in m.k) == sum(
-            m.vDemandDelayed[rp, k, i] for k in m.k
-        )
-
-    # -------------------------------------------------------------------------
-    # eDemandDeferral
-    #
-    # Updates accumulated deferral from net delayed demand.
-    #
-    # m/rp/k/i: The model and active index values.
-    # returns: The deferral-state balance constraint.
-    # -------------------------------------------------------------------------
-    @model.Constraint(model.rp, model.k, model.i, doc="Accumulated demand deferral balance")
+    @model.Constraint(model.rp, model.k, model.i, doc="Accumulated demand deferral balance (Constraint 56 in Morales-Espana et al.)")
     def eDemandDeferral(m, rp, k, i):
-        # Accumulated deferral increases with delay and decreases with anticipation.
-        if m.k.ord(k) == 1:
-            return m.vDemandDeferral[rp, k, i] == m.vDemandDelayed[rp, k, i] - m.vDemandAnticipated[rp, k, i]
-        prev_k = m.k.prev(k)
-        return (
-            m.vDemandDeferral[rp, k, i]
-            == m.vDemandDeferral[rp, prev_k, i]
-            + m.vDemandDelayed[rp, k, i]
-            - m.vDemandAnticipated[rp, k, i]
-        )
+        return m.vDemandDeferral[rp, k, i] == m.vDemandDeferral[rp, m.k.prevw(k), i] + m.vDemandIncrease[rp, k, i] - m.vDemandDecrease[rp, k, i]
 
-    # -------------------------------------------------------------------------
-    # eDemandDeferralUpperFutureAnticipated
-    #
-    # Bounds positive deferral using future anticipated demand.
-    #
-    # m/rp/k/i: The model and active index values.
-    # returns: Equation (57).
-    # -------------------------------------------------------------------------
-    @model.Constraint(
-        model.rp, model.k, model.i,
-        doc="Equation (57): deferral bounded by future anticipated demand",
-    )
-    def eDemandDeferralUpperFutureAnticipated(m, rp, k, i):
-        # Positive deferral cannot exceed anticipation available in the next Tau timesteps.
-        return m.vDemandDeferral[rp, k, i] <= sum(
-            m.vDemandAnticipated[rp, cyclic_timestep(k, offset), i]
-            for offset in range(1, _DSM_SHIFT_TAU + 1)
-        )
+    @model.Constraint(model.rp, model.k, model.i, doc="Deferral bounded by future increased demand (Constraint 57 in Morales-Espana et al.)")
+    def eDemandDeferralUpperFutureIncrease(m, rp, k, i):
+        return m.vDemandDeferral[rp, k, i] <= sum(m.vDemandIncrease[rp, relevant_k, i] for relevant_k in m.hDSMFutureTimesteps[i][k])
 
-    # -------------------------------------------------------------------------
-    # eDemandDeferralUpperPastDelayed
-    #
-    # Bounds positive deferral using current and past delayed demand.
-    #
-    # m/rp/k/i: The model and active index values.
-    # returns: Equation (58).
-    # -------------------------------------------------------------------------
-    @model.Constraint(
-        model.rp, model.k, model.i,
-        doc="Equation (58): deferral bounded by current and past delayed demand",
-    )
-    def eDemandDeferralUpperPastDelayed(m, rp, k, i):
-        # Positive deferral is bounded by current and recently passed delay.
-        return m.vDemandDeferral[rp, k, i] <= sum(
-            m.vDemandDelayed[rp, cyclic_timestep(k, -offset), i]
-            for offset in range(_DSM_SHIFT_TAU)
-        )
+    @model.Constraint(model.rp, model.k, model.i, doc="Deferral bounded by current and past decreased demand (Constraint 58 in Morales-Espana et al.)")
+    def eDemandDeferralUpperPastDecrease(m, rp, k, i):
+        return m.vDemandDeferral[rp, k, i] <= sum(m.vDemandDecrease[rp, relevant_k, i] for relevant_k in m.hDSMPastTimesteps[i][k])
 
-    # -------------------------------------------------------------------------
-    # eDemandDeferralLowerFutureDelayed
-    #
-    # Bounds negative deferral using future delayed demand.
-    #
-    # m/rp/k/i: The model and active index values.
-    # returns: Equation (59).
-    # -------------------------------------------------------------------------
-    @model.Constraint(
-        model.rp, model.k, model.i,
-        doc="Equation (59): deferral bounded by future delayed demand",
-    )
-    def eDemandDeferralLowerFutureDelayed(m, rp, k, i):
-        # Negative deferral is bounded by delay available in the next Tau timesteps.
-        return m.vDemandDeferral[rp, k, i] >= -sum(
-            m.vDemandDelayed[rp, cyclic_timestep(k, offset), i]
-            for offset in range(1, _DSM_SHIFT_TAU + 1)
-        )
+    @model.Constraint(model.rp, model.k, model.i, doc="Deferral bounded by future decreased demand (Constraint 59 in Morales-Espana et al.)")
+    def eDemandDeferralLowerFutureDecrease(m, rp, k, i):
+        return m.vDemandDeferral[rp, k, i] >= -sum(m.vDemandDecrease[rp, relevant_k, i] for relevant_k in m.hDSMFutureTimesteps[i][k])
 
-    # -------------------------------------------------------------------------
-    # eDemandDeferralLowerPastAnticipated
-    #
-    # Bounds negative deferral using current and past anticipated demand.
-    #
-    # m/rp/k/i: The model and active index values.
-    # returns: Equation (60).
-    # -------------------------------------------------------------------------
-    @model.Constraint(
-        model.rp, model.k, model.i,
-        doc="Equation (60): deferral bounded by current and past anticipated demand",
-    )
-    def eDemandDeferralLowerPastAnticipated(m, rp, k, i):
-        # Negative deferral is bounded by current and recently passed anticipation.
-        return m.vDemandDeferral[rp, k, i] >= -sum(
-            m.vDemandAnticipated[rp, cyclic_timestep(k, -offset), i]
-            for offset in range(_DSM_SHIFT_TAU)
-        )
+    @model.Constraint(model.rp, model.k, model.i, doc="Deferral bounded by current and past increased demand (Constraint 60 in Morales-Espana et al.)")
+    def eDemandDeferralLowerPastIncrease(m, rp, k, i):
+        return m.vDemandDeferral[rp, k, i] >= -sum(m.vDemandIncrease[rp, relevant_k, i] for relevant_k in m.hDSMPastTimesteps[i][k])
 
-    # -------------------------------------------------------------------------
-    # eAnticipateLimit
-    #
-    # Activates the anticipated-demand upper bound with a binary switch.
-    #
-    # m/rp/k/i: The model and active index values.
-    # returns: The binary anticipation-limit constraint.
-    # -------------------------------------------------------------------------
-    @model.Constraint(model.rp, model.k, model.i)
-    def eAnticipateLimit(m, rp, k, i):
-        # The binary switch activates the maximum amount of anticipated demand.
-        return m.vDemandAnticipated[rp, k, i] <= m.bAnticipate[rp, k, i] * m.pMaxAnticipatedDemand[rp, k, i]
+    @model.Constraint(model.rp, model.k, model.i, doc="Activates the increased-demand upper bound with a binary switch. (Constraint 61 in Morales-Espana et al.)")
+    def eDemandIncreaseLimit(m, rp, k, i):
+        return m.vDemandIncrease[rp, k, i] <= m.bIncrease[rp, k, i] * m.pFlexibleDemand[rp, k, i]
 
-    # -------------------------------------------------------------------------
-    # eDelayLimit
-    #
-    # Activates the delayed-demand upper bound with a binary switch.
-    #
-    # m/rp/k/i: The model and active index values.
-    # returns: The binary delay-limit constraint.
-    # -------------------------------------------------------------------------
-    @model.Constraint(model.rp, model.k, model.i)
-    def eDelayLimit(m, rp, k, i):
-        # The binary switch activates the maximum amount of delayed demand.
-        return m.vDemandDelayed[rp, k, i] <= m.bDelay[rp, k, i] * m.pMaxDelayedDemand[rp, k, i]
+    @model.Constraint(model.rp, model.k, model.i, doc="Activates the decreased-demand upper bound with a binary switch. (Constraint 62 in Morales-Espana et al.)")
+    def eDemandDecreaseLimit(m, rp, k, i):
+        return m.vDemandDecrease[rp, k, i] <= (1 - m.bIncrease[rp, k, i]) * m.pFlexibleDemand[rp, k, i]
 
-    # -------------------------------------------------------------------------
-    # eNoBoth
-    #
-    # Prevents simultaneous anticipation and delay at one timestep.
-    #
-    # m/rp/k/i: The model and active index values.
-    # returns: The mutual-exclusion constraint.
-    # -------------------------------------------------------------------------
-    @model.Constraint(model.rp, model.k, model.i)
-    def eNoBoth(m, rp, k, i):
-        # Anticipation and delay cannot be active simultaneously at one timestep.
-        return m.bAnticipate[rp, k, i] + m.bDelay[rp, k, i] <= 1
+    # Adjust pDemand for eDC_BalanceP (D^total = (D^nonDeferrable + D^flex) + d^+ - d^-) (modified Constraint 55 in Morales-Espana et al.)
+    for rp in model.rp:
+        for k in model.k:
+            for i in model.i:
+                model.eDC_BalanceP_expr[rp, k, i] += model.vDemandDecrease[rp, k, i] - model.vDemandIncrease[rp, k, i]
 
-    return 0.0
+    # Add shifting cost (only for one side (Increase) since every shifted demand would otherwise be counted twice)
+    first_stage_objective = sum(model.vDemandIncrease[rp, k, i] * model.pShiftCost[i] for rp in model.rp for k in model.k for i in model.i)
+    second_stage_objective = 0
 
+    # Adjust objective and return first_stage_objective expression
+    model.objective.expr += first_stage_objective + second_stage_objective
+    return first_stage_objective
+
+
+# TODO: Check if we need this below
 
 # -----------------------------------------------------------------------------
 # _draw_demand_shift_heatmap

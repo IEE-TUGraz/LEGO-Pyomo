@@ -33,7 +33,19 @@ def set_range_non_cyclic(set: pyo.Set, first_index: int, last_index: int):
 
 
 # Returns a list of elements from a set, starting from 'first_index' and ending at 'last_index' (both inclusive) with wrapping around
-def set_range_cyclic(set: pyo.Set, first_index: int, last_index: int):
+def set_range_cyclic(set: pyo.Set, first_index: int, last_index: int, move_first_index_into_set: bool = False):
+    if move_first_index_into_set:
+        while first_index > len(set):
+            first_index -= len(set)
+            if last_index > len(set):
+                last_index -= len(set)
+        while first_index < -len(set):
+            first_index += len(set)
+            if last_index < -len(set):
+                last_index += len(set)
+        if not (-len(set) <= first_index <= len(set)):
+            raise ValueError(f"Check failed: 'first_index' could not be moved into the set range automatically (ended at '{first_index}' for a set length of '{len(set)}'")
+
     if not (-len(set) <= first_index <= len(set)):
         raise ValueError(f"Check failed: -{len(set)} <= 'first_index' <= {len(set)}, which is not true for {first_index}")
     elif last_index < 1:
@@ -595,7 +607,7 @@ def evaluate_zoi_objective(model: pyo.ConcreteModel, line_filter: str = "both", 
                     list(zoi_g),
                     dict(line_weights),
                     list(hub_connections) if hub_connections else [],
-                    line_filter
+                    line_filter,
                 )
 
                 # Split work into chunks (one per CPU core)
@@ -614,7 +626,7 @@ def evaluate_zoi_objective(model: pyo.ConcreteModel, line_filter: str = "both", 
                         var_indices[i:i + chunk_size],
                         var_values[i:i + chunk_size],
                         var_coefs[i:i + chunk_size],
-                        *shared_data
+                        *shared_data,
                     )
                     chunks.append(chunk)
 
@@ -721,7 +733,7 @@ def extract_zoi_objective_data(model: pyo.ConcreteModel) -> Dict:
 
 
 def evaluate_zoi_objective_from_data(zoi_data: Dict, new_zoi_i: Optional[List] = None,
-                                      line_filter: str = "both") -> float:
+                                     line_filter: str = "both") -> float:
     """
     Recalculate ZOI objective from extracted data with optionally different ZOI definition.
 
@@ -774,12 +786,9 @@ def evaluate_zoi_objective_from_data(zoi_data: Dict, new_zoi_i: Optional[List] =
     # Check if we have new format (linear_vars_info) or old format (linear_vars_indices)
     if 'linear_vars_info' in zoi_data['objective']:
         # New format: (var_name, idx) pairs
-        for (var_name, idx), coef in zip(zoi_data['objective']['linear_vars_info'],
-                                          zoi_data['objective']['linear_coefs']):
+        for (var_name, idx), coef in zip(zoi_data['objective']['linear_vars_info'], zoi_data['objective']['linear_coefs']):
             if idx not in weight_cache:
-                weight_cache[idx] = _compute_variable_weight(
-                    idx, zoi_i, all_i, all_g, zoi_g, line_weights, hub_connections
-                )
+                weight_cache[idx] = _compute_variable_weight(idx, zoi_i, all_i, all_g, zoi_g, line_weights, hub_connections)
             weight = weight_cache[idx]
             if weight > 0.0:
                 var_key = (var_name, idx)
@@ -789,9 +798,7 @@ def evaluate_zoi_objective_from_data(zoi_data: Dict, new_zoi_i: Optional[List] =
         for idx, coef in zip(zoi_data['objective']['linear_vars_indices'],
                              zoi_data['objective']['linear_coefs']):
             if idx not in weight_cache:
-                weight_cache[idx] = _compute_variable_weight(
-                    idx, zoi_i, all_i, all_g, zoi_g, line_weights, hub_connections
-                )
+                weight_cache[idx] = _compute_variable_weight(idx, zoi_i, all_i, all_g, zoi_g, line_weights, hub_connections)
             weight = weight_cache[idx]
             if weight > 0.0:
                 value += weight * coef * var_values.get(idx, 0.0)

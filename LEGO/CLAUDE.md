@@ -72,7 +72,7 @@ regret_model = build_from_clone_with_fixed_results(dc_model, source_model, varia
 2. Calls `add_element_definitions_and_bounds()` on each enabled module (sets, parameters, variables)
 3. Calls `add_constraints()` on each enabled module (constraints, objective contributions)
 4. Optionally relaxes integer variables (if `pEnableRMIP`)
-5. Module execution order: power → thermalGen → vres → storage → secondReserve → importExport → softLineLoadLimits
+5. Module execution order: power → thermalGen → vres → storage → secondReserve → importExport → softLineLoadLimits → demandSideManagement
 
 ### First-Stage vs Second-Stage Variables
 
